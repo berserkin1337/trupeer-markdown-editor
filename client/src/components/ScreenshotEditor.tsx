@@ -673,7 +673,9 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>): void {
     if (event.button !== 0 || !fit || !image) return;
-    event.preventDefault();
+    // NOTE: no preventDefault here — cancelling pointerdown suppresses the browser's compatibility
+    // mouse events, which would kill native dblclick (double-click-to-edit). Text selection and
+    // touch scrolling are already handled by user-select/touch-action CSS on .canvas-shell.
     // A click on the canvas while a text label is being edited first commits that label.
     if (textEditRef.current) {
       finishTextEdit('commit');
@@ -1046,15 +1048,20 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
     const sx = fit.cssWidth / meta.width;
     const sy = fit.cssHeight / meta.height;
     const metrics = measureText(editingAnnotation.text, editingAnnotation.fontSize);
+    // The canvas draws each line with textBaseline 'top' at y + i*LINE_HEIGHT; a CSS line box adds
+    // ((LINE_HEIGHT - 1) / 2) of half-leading above the glyph em-box, so compensate to align the
+    // invisible textarea's caret exactly with the canvas-rendered glyphs.
+    const halfLeading = (editingAnnotation.fontSize * sy * (LINE_HEIGHT - 1)) / 2;
     const style: CSSProperties = {
-      left: editingAnnotation.x * sx - 6,
-      top: editingAnnotation.y * sy - 2,
-      width: Math.max(metrics.width * sx + 22, 72),
-      height: Math.max(metrics.height * sy + 6, editingAnnotation.fontSize * sy * LINE_HEIGHT + 4),
+      left: editingAnnotation.x * sx,
+      top: editingAnnotation.y * sy - halfLeading,
+      width: Math.max(metrics.width * sx + 24, 72),
+      height: Math.max(metrics.height * sy + halfLeading * 2, editingAnnotation.fontSize * sy * LINE_HEIGHT),
       fontSize: editingAnnotation.fontSize * sy,
       lineHeight: LINE_HEIGHT,
       fontFamily: FONT_FAMILY,
-      color: editingAnnotation.color,
+      color: 'transparent',
+      caretColor: editingAnnotation.color,
     };
     textOverlay = (
       <textarea
