@@ -1,0 +1,159 @@
+# Folio — Markdown & Screenshot Editor (client)
+
+Phase 1 frontend for the Markdown & Screenshot Editor described in [`../PLAN.md`](../PLAN.md):
+a single-surface WYSIWYG Markdown editor plus a canvas screenshot editor (annotate, blur/redact,
+crop, undo/redo), running against a fully typed **in-browser mock** of the HTTP API.
+
+## Run it
+
+```bash
+cd client
+npm install
+npm run dev        # http://localhost:5173
+```
+
+Other scripts:
+
+```bash
+npm run typecheck  # tsc --noEmit (strict)
+npm run build      # tsc --noEmit && vite build → client/dist
+npm run preview    # serve the production build on :4173
+```
+
+When the real server (`server/`, port 4000) exists, start the client with one flag:
+
+```bash
+USE_REAL_API=1 npm run dev
+```
+
+That switches `src/api.ts` from the mock to `src/httpApi.ts` (same interface) and turns on the
+Vite `/api` → `http://localhost:4000` proxy in `vite.config.ts`. By default no proxy is registered
+because nothing calls `/api` over the network.
+
+## What's in the app
+
+- **Sidebar** — document list (newest updated first, relative time), _New document_ (`⌘/Ctrl+N`),
+  hover delete with confirmation, mobile drawer.
+- **WYSIWYG editor** — TipTap v2 + `tiptap-markdown`. Inline formatting as you type (markdown input
+  rules for headings, lists, quotes, code fences, …) and markdown serialization for persistence.
+  Toolbar: H1–H3, bullet / numbered / checklist lists, bold, italic, inline code, link popover,
+  blockquote, code block, 3×3 table (+ contextual row/column/table controls), image upload.
+  Placeholder text is shown while a document is empty.
+- **Images** — custom block node rendered by `components/DocImage.tsx`: shows the original image
+  with the live annotation/crop overlay, opens the screenshot editor on click, can be removed on
+  hover. Insert via toolbar picker, clipboard paste, or drag-and-drop; all three upload through the
+  API and insert at the cursor / drop point.
+- **Screenshot editor** (full-screen modal, `components/ScreenshotEditor.tsx`) — tools: select,
+  rect, ellipse, arrow, text, blur/redact, crop. Draw by dragging; select / move / resize with
+  handles (8 handles for rect, ellipse, blur and text; 2 endpoints for arrows); double-click (or
+  Enter) a text annotation to edit it inline (`Enter` commits, `Shift+Enter` newline, `Esc`
+  cancels); `Delete` removes the selection; `Esc` deselects / steps back / asks before discarding.
+  Crop draws a single replaceable viewport; _Reset crop_ restores the full image. Contextual
+  properties panel with color, fill, stroke width, font size and blur strength. Undo/redo snapshot
+  stack (`⌘/Ctrl+Z`, `⌘/Ctrl+Shift+Z`, toolbar buttons) pushed only on committed operations.
+  Save (`⌘/Ctrl+S` or button) → `api.updateImageMeta`; Cancel discards (with confirmation when
+  dirty).
+- **Autosave** — 600 ms debounce on title + markdown with a `Saving… / Saved / Couldn't save`
+  indicator, serialized saves, forced save on `⌘/Ctrl+S`, and flush on document switch, unmount,
+  tab hide and reload (so a reload inside the debounce window never loses work).
+- **Polish** — loading skeletons, empty states, error toasts, confirmation dialogs, focus rings,
+  reduced-motion support, responsive layout (sidebar drawer < 900px).
+
+### Keyboard shortcuts
+
+| Where | Keys | Action |
+| --- | --- | --- |
+| App | `⌘/Ctrl+N` | New document |
+| App | `⌘/Ctrl+S` | Save now (forced flush) |
+| Screenshot editor | `V R O A T B C` | Select, Rectangle, Ellipse, Arrow, Text, Blur, Crop |
+| Screenshot editor | `⌘/Ctrl+Z` / `⌘/Ctrl+Shift+Z` (or `Ctrl+Y`) | Undo / Redo |
+| Screenshot editor | `Delete` / `Backspace` | Delete selected annotation |
+| Screenshot editor | `Esc` | Cancel drag / deselect / back to select / close (confirms if dirty) |
+| Screenshot editor | `Enter` (text selected) | Edit text |
+
+## Source map
+
+```
+src/
+  main.tsx                 React entry
+  App.tsx                  shell: doc list, active doc, loading/empty/error states, confirm + toasts
+  api.ts                   the ONLY backend entry point: typed functions + one-line mock switch
+  mockApi.ts               mock implementation (localStorage + IndexedDB blobs + seeded samples)
+  httpApi.ts               fetch implementation of the same interface (for the future server)
+  seed.ts, seed-docs/, seed-assets/   bundled sample docs + screenshots (copied from samples/)
+  types.ts                 canonical Annotation / Crop + API DTO types, ApiError
+  styles.css               hand-written design system (no Tailwind / UI kit)
+  components/
+    Sidebar.tsx            document list, new doc, delete affordance, shortcut hints
+    Editor.tsx             TipTap setup, autosave engine, image upload/paste/drop, title input
+    Toolbar.tsx            sticky formatting toolbar, link popover, table sub-bar
+    DocImage.tsx           image node view: shared-renderer canvas, hover chip, delete, modal host
+    ScreenshotEditor.tsx   full-screen canvas editor + property panel + inline text editor
+    ConfirmDialog.tsx      accessible confirm dialog (delete doc / discard edits)
+    Toasts.tsx             toast viewport
+  extensions/Image.ts      TipTap image node (markdown `![alt](/api/images/<id>)` round-trip)
+  lib/
+    render.ts              SINGLE source of truth for drawing image + crop + annotations
+    geometry.ts            text metrics, hit-testing, move/resize math, style presets, drafts
+    editorState.ts         undo/redo reducer for the screenshot editor
+    id.ts, idb.ts, platform.ts, time.ts, toast.ts
+```
+
+## How the mock works
+
+`api.ts` exposes the exact PLAN.md contract: `listDocs, createDoc, getDoc, updateDoc, deleteDoc,
+uploadImage, getImageFileUrl, getImageMeta, updateImageMeta, deleteImage` (plus `ApiError` and
+`errorMessage`). `const USE_MOCK = !__USE_REAL_API__` picks `mockApi` or `httpApi`; no other file
+knows which is active.
+
+- **Documents** live in `localStorage` (`trupeer.mock.v1.docs`). First run seeds three realistic
+  documents (Webhook Delivery Runbook, SSO Onboarding Guide, Checkout Visual Audit) with image
+  references rewritten to the canonical `/api/images/<id>` form. The billing screenshot ships with
+  three blur redactions + a text note so annotations are visible immediately.
+- **Image metadata** (`trupeer.mock.v1.images`) holds filename, dimensions, annotations and crop
+  for every seed/uploaded image, so annotation + crop edits survive reloads.
+- **Image bytes**: seed screenshots are Vite-bundled asset URLs; uploaded files go to IndexedDB
+  (`trupeer-mock` / `image-blobs`) and are exposed as object URLs (re-created on boot), keeping
+  large uploads out of the ~5 MB localStorage quota.
+- The mock simulates latency with promises, validates payloads, returns `ApiError(status, message)`
+  like the HTTP API (404 unknown ids, 400 malformed image/crop, 507 storage full), and sanitizes
+  uploaded mime types to PNG/JPEG/WebP/GIF.
+
+### Markdown round-trip notes
+
+- `getMarkdown()` uses `tiptap-markdown`'s node/mark specs with prosemirror-markdown's stock
+  `MarkdownSerializerState`. tiptap-markdown 0.8's own state relocates emphasis delimiters, which
+  corrupts formatting like ``**digits (`842`) without masking**`` found in the samples; the stock
+  state keeps all three sample documents round-tripping cleanly (the only change is equivalent
+  emphasis placement inside inline code/nested marks).
+- `Markdown.configure({ html: true })` is a safety net: a table cell with several paragraphs (or
+  another structure GFM cannot express) serializes as embedded HTML instead of degrading to a
+  `[table]` placeholder. Regular tables serialize as GFM pipe tables.
+- The custom `image` node always serializes to `![alt](/api/images/<id>)`; anything that is not an
+  `/api/images/...` reference renders as a plain external image.
+
+## Rendering contract
+
+`lib/render.ts` draws image → annotations → crop-scrim in original-image pixel coordinates:
+
+1. Crop applies first: `drawScene` translates the context by `-crop.(x|y)` and clips to the
+   viewport; annotations stay in original-image px so they are simply offset by the crop origin.
+2. Blur: the region under the blur rect is downscaled step-by-step (box averaging) and redrawn with
+   `imageSmoothingEnabled = false` — a pixel mosaic with cell size `2 × intensity` original px.
+   Nothing is baked into stored images; `meta` keeps only JSON annotations + crop.
+3. The document view (`renderFittedToCanvas`) and the modal (`drawScene(..., { showFull: true })`)
+   share every primitive (stroke, arrow head, text font/line-height/shadow, fill alpha, mosaic), so
+   output is identical. The modal shows the full original with the crop area bright and everything
+   else dimmed, and draws selection/crop handles + hit-testing in its own overlay canvas.
+
+## Known limits / next steps
+
+- **PDF export is not built** — explicitly out of scope for Phase 1 (per PLAN.md); the toolbar has
+  no export button yet.
+- The backend in `server/` is not part of this change; `httpApi.ts` is ready for it.
+- Font is the system UI stack with `Inter` first (no webfont download; keeps the app offline-safe).
+- Uploaded image blobs live in IndexedDB in the mock only; the real server will store them on disk.
+- Tab focus is not trapped inside the screenshot modal (Escape, shortcuts and dialog focus work;
+  the editor is pointer-driven).
+- `deleteImage` is implemented in both API layers but not surfaced in the UI yet (there is no
+  image library screen).
