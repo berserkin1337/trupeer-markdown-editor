@@ -8,6 +8,7 @@ import {
   useState,
   type ChangeEvent,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { EditorContent, useEditor, type Editor as TiptapEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
@@ -23,7 +24,7 @@ import { Markdown } from 'tiptap-markdown';
 import { MarkdownSerializerState } from 'prosemirror-markdown';
 import type { EditorView } from '@tiptap/pm/view';
 import type { Slice } from '@tiptap/pm/model';
-import { AlertCircle, Check, Loader2 } from 'lucide-react';
+import { AlertCircle, Check, Copy, ExternalLink, Loader2, Unlink } from 'lucide-react';
 import * as api from '../api';
 import { errorMessage, type Doc, type ImageUpload } from '../types';
 import { countWords } from '../lib/time';
@@ -36,6 +37,22 @@ const ACCEPTED_IMAGES = 'image/png,image/jpeg,image/webp,image/gif';
 const IMAGE_FILE_PATTERN = /\.(png|jpe?g|webp|gif)$/i;
 
 type SaveState = 'saved' | 'saving' | 'error';
+
+/** State for the small link-action chip that appears when a link in the document is clicked. */
+type LinkChip = {
+  href: string;
+  /** ProseMirror range covering the link text, used by "Remove link". */
+  range: { from: number; to: number };
+  /** Position relative to the scrolling .doc-page, so the chip moves with the content. */
+  top: number;
+  left: number;
+};
+
+/** Middle-truncates long URLs for the chip's label. */
+function displayHref(href: string): string {
+  if (href.length <= 48) return href;
+  return `${href.slice(0, 28)}…${href.slice(-18)}`;
+}
 
 export type EditorHandle = {
   /** Save any pending edits immediately (resolves once the save attempt settles). */
@@ -123,10 +140,13 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   const [saveState, setSaveState] = useState<SaveState>('saved');
   const [wordCount, setWordCount] = useState(0);
   const [uploadingCount, setUploadingCount] = useState(0);
+  /** Floating Open/Copy/Remove chip shown when a link inside the document is clicked. */
+  const [linkChip, setLinkChip] = useState<LinkChip | null>(null);
 
   const titleRef = useRef<HTMLInputElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const editorInstanceRef = useRef<TiptapEditor | null>(null);
+  const pageRef = useRef<HTMLElement>(null);
 
   const titleValueRef = useRef(title);
   titleValueRef.current = title;
@@ -402,6 +422,85 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   }, [editor]);
 
   /* -------------------------------------------------------------------------------------------- *
+   * Link interaction: clicking a link shows an Open/Copy/Remove chip; ⌘/Ctrl+Click opens directly
+   * ------------------------------------------------------------------------------------------ */
+
+  const openLinkHref = useCallback((href: string) => {
+    window.open(href, '_blank', 'noopener,noreferrer');
+    setLinkChip(null);
+  }, []);
+
+  const copyLinkHref = useCallback(async (href: string) => {
+    try {
+      await navigator.clipboard.writeText(href);
+      toast.success('Link copied');
+    } catch {
+      toast.error('Could not copy the link');
+    }
+  }, []);
+
+  const removeChipLink = useCallback(() => {
+    const chip = linkChip;
+    const editor = editorInstanceRef.current;
+    if (!chip || !editor) return;
+    editor.chain().focus().setTextSelection({ from: chip.range.from, to: chip.range.to }).unsetLink().run();
+    setLinkChip(null);
+  }, [linkChip]);
+
+  const handleContentClick = useCallback(
+    (event: ReactMouseEvent<HTMLDivElement>) => {
+      const anchor = (event.target as HTMLElement).closest('a');
+      if (!anchor) {
+        setLinkChip(null);
+        return;
+      }
+      const editor = editorInstanceRef.current;
+      const page = pageRef.current;
+      if (!editor) return;
+      event.preventDefault();
+      const href = anchor.getAttribute('href') ?? '';
+      if ((event.metaKey || event.ctrlKey) && href) {
+        window.open(href, '_blank', 'noopener,noreferrer');
+        setLinkChip(null);
+        return;
+      }
+      let range: LinkChip['range'] = { from: 0, to: 0 };
+      try {
+        const view = editor.view;
+        const from = view.posAtDOM(anchor, 0);
+        const to = view.posAtDOM(anchor, anchor.childNodes.length);
+        range = { from: Math.min(from, to), to: Math.max(from, to) };
+      } catch {
+        // Anchor outside the editable tree (e.g. inside a node view) — Remove falls back to the cursor.
+      }
+      if (!page) return;
+      const anchorRect = anchor.getBoundingClientRect();
+      const pageRect = page.getBoundingClientRect();
+      setLinkChip({
+        href,
+        range,
+        top: anchorRect.bottom - pageRect.top + 6,
+        left: Math.max(0, anchorRect.left - pageRect.left),
+      });
+    },
+    [],
+  );
+
+  useEffect(() => {
+    if (!linkChip) return;
+    const onKey = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape') setLinkChip(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [linkChip]);
+
+  // A different document means the old chip's geometry is stale.
+  useEffect(() => {
+    setLinkChip(null);
+  }, [doc.id]);
+
+  /* -------------------------------------------------------------------------------------------- *
    * Title + file picker handlers
    * ------------------------------------------------------------------------------------------ */
 
@@ -475,7 +574,7 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       />
 
       <div className="editor-scroll">
-        <main className="doc-page">
+        <main className="doc-page" ref={pageRef}>
           <input
             ref={titleRef}
             className="doc-title"
@@ -496,7 +595,49 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
             <span className="doc-meta-extra">· Click any screenshot to edit it</span>
           </div>
 
-          <EditorContent editor={editor} className="doc-content" />
+          <div className="doc-content-host" onClickCapture={handleContentClick}>
+            <EditorContent editor={editor} className="doc-content" />
+          </div>
+
+          {linkChip && (
+            <div
+              className="link-chip"
+              style={{ top: linkChip.top, left: linkChip.left }}
+              role="group"
+              aria-label="Link actions"
+            >
+              <span className="link-chip-url" title={linkChip.href}>
+                {displayHref(linkChip.href)}
+              </span>
+              <button
+                type="button"
+                className="link-chip-btn"
+                title="Open link (⌘Click)"
+                aria-label="Open link"
+                onClick={() => openLinkHref(linkChip.href)}
+              >
+                <ExternalLink size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="link-chip-btn"
+                title="Copy link"
+                aria-label="Copy link"
+                onClick={() => void copyLinkHref(linkChip.href)}
+              >
+                <Copy size={13} aria-hidden="true" />
+              </button>
+              <button
+                type="button"
+                className="link-chip-btn"
+                title="Remove link"
+                aria-label="Remove link"
+                onClick={removeChipLink}
+              >
+                <Unlink size={13} aria-hidden="true" />
+              </button>
+            </div>
+          )}
 
           {uploading && (
             <div className="upload-chip" role="status">
