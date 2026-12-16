@@ -12,6 +12,8 @@ import {
 } from 'react';
 import { EditorContent, useEditor, type Editor as TiptapEditor } from '@tiptap/react';
 import StarterKit from '@tiptap/starter-kit';
+import CodeBlock from '@tiptap/extension-code-block';
+import Code from '@tiptap/extension-code';
 import Link from '@tiptap/extension-link';
 import Placeholder from '@tiptap/extension-placeholder';
 import Table from '@tiptap/extension-table';
@@ -76,6 +78,36 @@ type MarkdownStorage = {
     serializer: { nodes: Record<string, unknown>; marks: Record<string, unknown> };
   };
 };
+
+/* ---------------------------------------------------------------------------------------------- *
+ * Code should never be spellchecked: red squiggles under identifiers and tokens are pure noise.
+ * The `spellcheck` attribute is inherited in the DOM, so rendering `spellcheck="false"` on code
+ * blocks and inline code turns checking off for exactly those subtrees while prose keeps it.
+ * ---------------------------------------------------------------------------------------------- */
+
+const NoSpellCodeBlock = CodeBlock.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      spellcheck: {
+        default: false,
+        renderHTML: () => ({ spellcheck: 'false' }),
+      },
+    };
+  },
+});
+
+const NoSpellCode = Code.extend({
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      spellcheck: {
+        default: false,
+        renderHTML: () => ({ spellcheck: 'false' }),
+      },
+    };
+  },
+});
 
 /** prosemirror-markdown's .d.ts omits the internal constructor and `out` field, so type them here. */
 type SerializerStateInstance = { renderContent(doc: TiptapEditor['state']['doc']): void; out: string };
@@ -341,7 +373,12 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     () => [
       StarterKit.configure({
         heading: { levels: [1, 2, 3] },
+        // Replaced by the NoSpell* variants below (same nodes, plus spellcheck="false").
+        codeBlock: false,
+        code: false,
       }),
+      NoSpellCodeBlock,
+      NoSpellCode,
       Link.configure({
         openOnClick: false,
         autolink: true,
