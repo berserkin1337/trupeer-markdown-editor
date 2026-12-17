@@ -2,8 +2,11 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { NodeViewWrapper, type NodeViewProps } from '@tiptap/react';
 import { ImageOff, Pencil, Trash2 } from 'lucide-react';
 import * as api from '../api';
-import { errorMessage, type ImageMeta } from '../types';
+import { errorMessage, type ImageMeta, type UpdateImageMetaInput } from '../types';
+import type { ImageOptions } from '../extensions/Image';
 import { getViewport, renderFittedToCanvas } from '../lib/render';
+import { onSync } from '../lib/tabSync';
+import ImageViewer from './ImageViewer';
 import ScreenshotEditor from './ScreenshotEditor';
 
 /**
@@ -25,20 +28,51 @@ type ApiImageProps = {
   imageId: string;
   alt: string;
   selected: boolean;
+  editable: boolean;
+  /** Edits from an older version, shown in place of the current ones. */
+  versionEdits?: UpdateImageMetaInput;
+  onEdited: (() => void) | null;
   onDelete: () => void;
 };
 
 /**
  * The document-view rendering of an API-backed screenshot: loads /meta, draws original image +
- * annotations + crop through the shared renderer, and opens the editor modal when clicked.
+ * annotations + crop through the shared renderer. Clicking opens the large preview with Edit and
+ * Delete actions; Edit opens the editor modal.
  */
-function ApiImage({ imageId, alt, selected, onDelete }: ApiImageProps) {
+function ApiImage({ imageId, alt, selected, editable, versionEdits, onEdited, onDelete }: ApiImageProps) {
   const [meta, setMeta] = useState<ImageMeta | null>(null);
   const [image, setImage] = useState<HTMLImageElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
+  const [viewing, setViewing] = useState(false);
   const [editing, setEditing] = useState(false);
+  /** Counts changes made elsewhere, such as in another tab. */
+  const [syncTick, setSyncTick] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+
+  useEffect(() => {
+    if (versionEdits) return;
+    return onSync((message) => {
+      if (message.type === 'image' && (message.id ?? imageId) === imageId) setSyncTick((tick) => tick + 1);
+    });
+  }, [imageId, versionEdits]);
+
+  // Refresh in place, without the loading state. An open screenshot editor keeps its own edits;
+  // this runs again when it closes.
+  useEffect(() => {
+    if (syncTick === 0 || editing) return;
+    let cancelled = false;
+    api.getImageMeta(imageId).then(
+      (next) => {
+        if (!cancelled) setMeta((current) => (JSON.stringify(current) === JSON.stringify(next) ? current : next));
+      },
+      () => {}, // Keep showing the last known state.
+    );
+    return () => {
+      cancelled = true;
+    };
+  }, [imageId, syncTick, editing]);
 
   useEffect(() => {
     let cancelled = false;
@@ -48,7 +82,7 @@ function ApiImage({ imageId, alt, selected, onDelete }: ApiImageProps) {
     api
       .getImageMeta(imageId)
       .then((next) => {
-        if (!cancelled) setMeta(next);
+        if (!cancelled) setMeta({ ...next, ...versionEdits });
       })
       .catch((cause: unknown) => {
         if (!cancelled) setError(errorMessage(cause));
@@ -56,7 +90,7 @@ function ApiImage({ imageId, alt, selected, onDelete }: ApiImageProps) {
     return () => {
       cancelled = true;
     };
-  }, [imageId, reloadTick]);
+  }, [imageId, reloadTick, versionEdits]);
 
   useEffect(() => {
     if (!meta) return;
@@ -117,8 +151,8 @@ function ApiImage({ imageId, alt, selected, onDelete }: ApiImageProps) {
   const ratio = viewport ? `${viewport.w} / ${viewport.h}` : '16 / 9';
   const ready = Boolean(meta && image && !error);
 
-  const openEditor = () => {
-    if (meta) setEditing(true);
+  const openViewer = () => {
+    if (meta && image) setViewing(true);
   };
 
   return (
@@ -141,39 +175,66 @@ function ApiImage({ imageId, alt, selected, onDelete }: ApiImageProps) {
           <div className="doc-image-skeleton" style={{ aspectRatio: ratio }} aria-hidden="true" />
         ) : (
           <div
-            className="doc-image-surface"
-            role="button"
-            tabIndex={0}
-            aria-label={alt ? `Edit screenshot: ${alt}` : 'Edit screenshot'}
-            onClick={openEditor}
-            onKeyDown={(event) => {
+            className={editable ? 'doc-image-surface' : 'doc-image-surface doc-image-surface--static'}
+            role={editable ? 'button' : 'img'}
+            tabIndex={editable ? 0 : undefined}
+            aria-label={editable ? (alt ? `View image: ${alt}` : 'View image') : alt || 'Screenshot'}
+            aria-haspopup={editable ? 'dialog' : undefined}
+            onClick={editable ? openViewer : undefined}
+            onKeyDown={editable ? (event) => {
               if (event.key === 'Enter' || event.key === ' ') {
                 event.preventDefault();
-                openEditor();
+                openViewer();
               }
-            }}
+            } : undefined}
           >
             <canvas ref={canvasRef} className="doc-image-canvas" style={{ aspectRatio: ratio }} />
-            <div className="doc-image-hover" aria-hidden="true">
-              <span className="doc-image-chip">
-                <Pencil size={13} /> Edit screenshot
-              </span>
-            </div>
           </div>
         )}
-        <button
-          type="button"
-          className="doc-image-delete"
-          title="Remove image from document"
-          aria-label="Remove image from document"
-          onClick={(event) => {
-            event.stopPropagation();
+        {editable && <div className="doc-image-actions">
+          <button
+            type="button"
+            className="doc-image-action"
+            title="Edit screenshot"
+            aria-label="Edit screenshot"
+            onClick={(event) => {
+              event.stopPropagation();
+              if (meta && image) setEditing(true);
+            }}
+          >
+            <Pencil size={15} />
+          </button>
+          <button
+            type="button"
+            className="doc-image-action doc-image-action--danger"
+            title="Remove image from document"
+            aria-label="Remove image from document"
+            onClick={(event) => {
+              event.stopPropagation();
+              onDelete();
+            }}
+          >
+            <Trash2 size={15} />
+          </button>
+        </div>}
+      </figure>
+
+      {viewing && meta && image && (
+        <ImageViewer
+          meta={meta}
+          image={image}
+          alt={alt}
+          onClose={() => setViewing(false)}
+          onEdit={() => {
+            setViewing(false);
+            setEditing(true);
+          }}
+          onDelete={() => {
+            setViewing(false);
             onDelete();
           }}
-        >
-          <Trash2 size={15} />
-        </button>
-      </figure>
+        />
+      )}
 
       {editing && meta && (
         <ScreenshotEditor
@@ -182,6 +243,7 @@ function ApiImage({ imageId, alt, selected, onDelete }: ApiImageProps) {
           onSaved={(updated) => {
             setMeta(updated);
             setEditing(false);
+            onEdited?.();
           }}
         />
       )}
@@ -190,14 +252,25 @@ function ApiImage({ imageId, alt, selected, onDelete }: ApiImageProps) {
 }
 
 /** TipTap React node view for the custom `image` node. */
-export default function DocImage({ node, selected, deleteNode }: NodeViewProps) {
+export default function DocImage({ node, selected, deleteNode, editor, extension }: NodeViewProps) {
   const src = typeof node.attrs.src === 'string' ? node.attrs.src : '';
   const alt = typeof node.attrs.alt === 'string' ? node.attrs.alt : '';
   const imageId = parseImageId(src);
   const remove = () => deleteNode();
 
   if (imageId) {
-    return <ApiImage imageId={imageId} alt={alt} selected={selected} onDelete={remove} />;
+    const { onEdited, versionImages } = extension.options as ImageOptions;
+    return (
+      <ApiImage
+        imageId={imageId}
+        alt={alt}
+        selected={selected}
+        editable={editor.isEditable}
+        versionEdits={versionImages?.[imageId]}
+        onEdited={onEdited}
+        onDelete={remove}
+      />
+    );
   }
 
   return (
@@ -214,22 +287,24 @@ export default function DocImage({ node, selected, deleteNode }: NodeViewProps) 
             </span>
             <div className="doc-image-error-text">
               <strong>Image has no source</strong>
-              <p>Remove it and insert the screenshot again.</p>
+              {editor.isEditable && <p>Remove it and insert the screenshot again.</p>}
             </div>
           </div>
         )}
-        <button
-          type="button"
-          className="doc-image-delete"
-          title="Remove image from document"
-          aria-label="Remove image from document"
-          onClick={(event) => {
-            event.stopPropagation();
-            remove();
-          }}
-        >
-          <Trash2 size={15} />
-        </button>
+        {editor.isEditable && <div className="doc-image-actions">
+          <button
+            type="button"
+            className="doc-image-action doc-image-action--danger"
+            title="Remove image from document"
+            aria-label="Remove image from document"
+            onClick={(event) => {
+              event.stopPropagation();
+              remove();
+            }}
+          >
+            <Trash2 size={15} />
+          </button>
+        </div>}
       </figure>
     </NodeViewWrapper>
   );

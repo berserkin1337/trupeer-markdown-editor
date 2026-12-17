@@ -10,35 +10,47 @@ import {
   type KeyboardEvent as ReactKeyboardEvent,
   type MouseEvent as ReactMouseEvent,
 } from 'react';
-import { EditorContent, useEditor, type Editor as TiptapEditor } from '@tiptap/react';
+import { EditorContent, ReactNodeViewRenderer, useEditor, type Editor as TiptapEditor } from '@tiptap/react';
 import { Extension } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
-import CodeBlock from '@tiptap/extension-code-block';
+import CodeBlockLowlight from '@tiptap/extension-code-block-lowlight';
 import Code from '@tiptap/extension-code';
+import Blockquote from '@tiptap/extension-blockquote';
 import Link from '@tiptap/extension-link';
-import Placeholder from '@tiptap/extension-placeholder';
-import Table from '@tiptap/extension-table';
-import TableRow from '@tiptap/extension-table-row';
-import TableHeader from '@tiptap/extension-table-header';
-import TableCell from '@tiptap/extension-table-cell';
-import TaskList from '@tiptap/extension-task-list';
-import TaskItem from '@tiptap/extension-task-item';
-import { Markdown } from 'tiptap-markdown';
-import { MarkdownSerializerState } from 'prosemirror-markdown';
+import { Placeholder } from '@tiptap/extensions';
+import { Table, TableRow, TableHeader, TableCell } from '@tiptap/extension-table';
+import { TaskList } from '@tiptap/extension-list';
 import type { EditorView } from '@tiptap/pm/view';
 import type { Slice } from '@tiptap/pm/model';
 import { Plugin, PluginKey } from '@tiptap/pm/state';
-import { AlertCircle, Check, Copy, ExternalLink, Loader2, Unlink } from 'lucide-react';
+import { AlertCircle, Check, Copy, ExternalLink, History, Loader2, Unlink } from 'lucide-react';
+import { common, createLowlight } from 'lowlight';
 import * as api from '../api';
 import { errorMessage, type Doc, type ImageUpload } from '../types';
 import { countWords } from '../lib/time';
 import { clearDocDraft, readDocDraft, sameContent, writeDocDraft, type DocContent } from '../lib/docDraft';
+import { replaceDocument } from '../lib/replaceDocument';
+import { notifyThisTab } from '../lib/tabSync';
 import { toast } from '../lib/toast';
 import { Image } from '../extensions/Image';
+import {
+  FolioListItem,
+  FolioMarkdown,
+  FolioOrderedList,
+  FolioParagraph,
+  FolioTaskItem,
+  codeBlockMarkdown,
+  linkMarkdown,
+} from '../extensions/markdown';
+import { stickyCodePlugin } from '../extensions/stickyCode';
 import Toolbar from './Toolbar';
 import ExportControl from './ExportControl';
+import CodeBlockView from './CodeBlockView';
+import VersionHistory from './VersionHistory';
 
 const AUTOSAVE_DELAY_MS = 600;
+const MAX_UNCONFIRMED_SAVES = 10;
+const DIALOG_RETRY_MS = 1000;
 const ACCEPTED_IMAGES = 'image/png,image/jpeg,image/webp,image/gif';
 const IMAGE_FILE_PATTERN = /\.(png|jpe?g|webp|gif)$/i;
 
@@ -101,6 +113,12 @@ function displayHref(href: string): string {
 export type EditorHandle = {
   /** Wait for pending uploads and report whether the latest edits were saved. */
   flush: () => Promise<boolean>;
+  /** True while a recovered draft or a save conflict is blocking every save attempt. */
+  isBlockedByConflict: () => boolean;
+  /** True while this tab holds edits that the server has not confirmed. */
+  hasUnsavedEdits: () => boolean;
+  /** Pick up a newer version saved by another tab or device. */
+  sync: () => Promise<void>;
   /** Cancel the pending autosave and skip the flush-on-unmount (used before deleting this doc). */
   discard: () => void;
   /** Undo `discard()` when the delete did not go through. */
@@ -112,14 +130,9 @@ type EditorProps = {
   /** Incrementing counter: when it changes (and is > 0) the title input is focused and selected. */
   focusTitleTick: number;
   onPersisted: (doc: Doc) => void;
+  onRestored: (doc: Doc) => void;
   onOpenSidebar: () => void;
   sidebarOpen: boolean;
-};
-
-type MarkdownStorage = {
-  markdown: {
-    serializer: { nodes: Record<string, unknown>; marks: Record<string, unknown> };
-  };
 };
 
 /* ---------------------------------------------------------------------------------------------- *
@@ -128,7 +141,13 @@ type MarkdownStorage = {
  * blocks and inline code turns checking off for exactly those subtrees while prose keeps it.
  * ---------------------------------------------------------------------------------------------- */
 
-const NoSpellCodeBlock = CodeBlock.extend({
+const lowlight = createLowlight(common);
+
+const HighlightedCodeBlock = CodeBlockLowlight.extend({
+  ...codeBlockMarkdown,
+  addNodeView() {
+    return ReactNodeViewRenderer(CodeBlockView, { contentDOMElementTag: 'code' });
+  },
   addAttributes() {
     return {
       ...this.parent?.(),
@@ -138,42 +157,75 @@ const NoSpellCodeBlock = CodeBlock.extend({
       },
     };
   },
-});
-
-const NoSpellCode = Code.extend({
-  addAttributes() {
-    return {
-      ...this.parent?.(),
-      spellcheck: {
-        default: false,
-        renderHTML: () => ({ spellcheck: 'false' }),
-      },
-    };
+}).configure({
+  lowlight: {
+    ...lowlight,
+    // Keep untagged blocks and unknown languages as plain text.
+    highlightAuto: () => ({ children: [] }),
   },
 });
-
-/** prosemirror-markdown's .d.ts omits the internal constructor and `out` field, so type them here. */
-type SerializerStateInstance = { renderContent(doc: TiptapEditor['state']['doc']): void; out: string };
-type SerializerStateConstructor = new (
-  nodes: Record<string, unknown>,
-  marks: Record<string, unknown>,
-  options: { hardBreakNodeName?: string },
-) => SerializerStateInstance;
 
 /**
- * Serializes the document with tiptap-markdown's node/mark specs (tables, task lists, code blocks,
- * our custom image node, …) on top of prosemirror-markdown's stock state.
- *
- * We deliberately do not call `editor.storage.markdown.getMarkdown()`: tiptap-markdown 0.8 ships a
- * custom state that relocates emphasis delimiters, which corrupts formatting such as
- * `**bold with `code` inside**` (present in the sample docs). The stock state round-trips cleanly.
+ * `inclusive: false` keeps typing at a code boundary outside the mark: with the stock mark, a
+ * caret placed between inline code and a following character (e.g. "`Ref #123`") inherits the
+ * code mark from stored marks, so every keystroke was appended *inside* the code instead of
+ * producing plain text — there was no way to write between the code and the closing paren.
+ * `stickyCodePlugin` keeps an explicit toggle active for more than the first typed character.
+ */
+const NoSpellCode = Code.extend({
+  inclusive: false,
+  // Markdown allows bold or linked code. The stock mark excludes every other mark, so editing such
+  // text would silently drop its formatting.
+  excludes: 'code',
+  addProseMirrorPlugins() {
+    return [...(this.parent?.() ?? []), stickyCodePlugin()];
+  },
+  addAttributes() {
+    return {
+      ...this.parent?.(),
+      spellcheck: {
+        default: false,
+        renderHTML: () => ({ spellcheck: 'false' }),
+      },
+    };
+  },
+});
+
+/**
+ * Stock blockquotes trap the caret: pressing Enter at the end only adds another paragraph
+ * *inside* the quote, so normal text can never follow it. TipTap 3's blockquote still has no
+ * native Enter-escape (its only keyboard shortcuts are Mod-Shift-b and Backspace), so we keep
+ * supplying it here. Pressing Enter on an empty quoted paragraph lifts it out of the quote,
+ * matching the standard Notion/GitHub flow: type the quote, Enter, Enter, keep writing below it.
+ */
+const ExitableBlockquote = Blockquote.extend({
+  addKeyboardShortcuts() {
+    return {
+      ...this.parent?.(),
+      Enter: () => {
+        const { selection } = this.editor.state;
+        const { $from, empty } = selection;
+        if (
+          !empty ||
+          $from.parent.type.name !== 'paragraph' ||
+          $from.parent.content.size !== 0 ||
+          $from.node(-1)?.type.name !== 'blockquote'
+        ) {
+          return false;
+        }
+        return this.editor.chain().focus().toggleBlockquote().run();
+      },
+    };
+  },
+});
+
+/**
+ * Serializes the editor content to Markdown via the official `@tiptap/markdown` extension. This is
+ * marked-based and handles tables, task lists, code blocks, blockquotes and our custom image node
+ * through each extension's `renderMarkdown` config.
  */
 function getMarkdown(editor: TiptapEditor): string {
-  const serializer = (editor.storage as unknown as MarkdownStorage).markdown.serializer;
-  const State = MarkdownSerializerState as unknown as SerializerStateConstructor;
-  const state = new State(serializer.nodes, serializer.marks, { hardBreakNodeName: 'hardBreak' });
-  state.renderContent(editor.state.doc);
-  return state.out;
+  return editor.getMarkdown();
 }
 
 function extractImageFiles(data: DataTransfer | null): File[] {
@@ -208,17 +260,21 @@ function altFromFilename(filename: string): string {
  * One instance is mounted per document (keyed by doc id in App), so pending saves flush on switch.
  */
 const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
-  { doc, focusTitleTick, onPersisted, onOpenSidebar, sidebarOpen },
+  { doc, focusTitleTick, onPersisted, onRestored, onOpenSidebar, sidebarOpen },
   ref,
 ) {
   const [storedDraft] = useState(() => readDocDraft(doc.id));
   const draft = storedDraft && !sameContent(storedDraft, doc) ? storedDraft : undefined;
-  const [recoveryConflict, setRecoveryConflict] = useState(Boolean(draft && draft.baseUpdatedAt !== doc.updatedAt
+  const [recoveryConflict, setRecoveryConflict] = useState(Boolean(draft && draft.baseVersion !== doc.version
     && !(draft.pending && sameContent(draft.pending, doc))));
   const [title, setTitle] = useState(draft?.title ?? doc.title);
   const [saveState, setSaveState] = useState<SaveState>(draft ? 'saving' : 'saved');
+  /** The server copy offered by the conflict banner; null until a fresh one has loaded. */
+  const [serverDoc, setServerDoc] = useState<Doc | null>(recoveryConflict ? doc : null);
+  const [serverDocFailed, setServerDocFailed] = useState(false);
   const [wordCount, setWordCount] = useState(0);
   const [uploadingCount, setUploadingCount] = useState(0);
+  const [historyOpen, setHistoryOpen] = useState(false);
   /** Floating Open/Copy/Remove chip shown when a link inside the document is clicked. */
   const [linkChip, setLinkChip] = useState<LinkChip | null>(null);
 
@@ -231,8 +287,12 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   titleValueRef.current = title;
   const dirtyRef = useRef(Boolean(draft));
   const conflictRef = useRef(recoveryConflict);
-  const savedVersionRef = useRef(recoveryConflict && draft ? draft.baseUpdatedAt : doc.updatedAt);
+  const versionRef = useRef(recoveryConflict && draft ? draft.baseVersion : doc.version);
   const lastAttemptRef = useRef<DocContent | undefined>(draft?.pending);
+  /** Contents sent since the last confirmed save. One may have been stored without a response. */
+  const unconfirmedRef = useRef<DocContent[]>(draft?.pending ? [draft.pending] : []);
+  /** Set when a save replaces another session's work, which must stay in version history. */
+  const keepPreviousRef = useRef(false);
   const hasDraftCopyRef = useRef(Boolean(draft));
   const timerRef = useRef<number | null>(null);
   const savingPromiseRef = useRef<Promise<boolean> | null>(null);
@@ -255,7 +315,7 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         : undefined);
       if (current) {
         hasDraftCopyRef.current = writeDocDraft(doc.id, {
-          ...current, baseUpdatedAt: savedVersionRef.current, pending: lastAttemptRef.current,
+          ...current, baseVersion: versionRef.current, pending: lastAttemptRef.current,
         });
         return hasDraftCopyRef.current;
       }
@@ -263,6 +323,16 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       // The normal save path reports Markdown serialization failures.
     }
     return false;
+  }, [doc.id]);
+
+  const loadServerDoc = useCallback(async (): Promise<Doc | null> => {
+    setServerDocFailed(false);
+    try {
+      return await api.getDoc(doc.id);
+    } catch {
+      setServerDocFailed(true);
+      return null;
+    }
   }, [doc.id]);
 
   const flush = useCallback(
@@ -296,14 +366,18 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         setSaveState('saving');
         const title = titleValueRef.current;
 
+        let adopted = false;
         const task = (async () => {
           try {
-            const payload = { title, markdown: getMarkdown(editor) };
+            const payload = { title, markdown: getMarkdown(editor), expectedVersion: versionRef.current };
             preserveDraft(payload);
             lastAttemptRef.current = payload;
-            const updated = await api.updateDoc(doc.id, payload);
-            savedVersionRef.current = updated.updatedAt;
+            unconfirmedRef.current = [...unconfirmedRef.current, { title, markdown: payload.markdown }].slice(-MAX_UNCONFIRMED_SAVES);
+            const updated = await api.updateDoc(doc.id, { ...payload, keepPrevious: keepPreviousRef.current || undefined });
+            keepPreviousRef.current = false;
+            versionRef.current = updated.version;
             lastAttemptRef.current = undefined;
+            unconfirmedRef.current = [];
             if (!suppressRef.current) onPersistedRef.current(updated);
             if (dirtyRef.current) {
               preserveDraft();
@@ -315,8 +389,29 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
             return true;
           } catch (error) {
             dirtyRef.current = true;
+            if (error instanceof api.ApiError && error.status === 409) {
+              const fresh = await loadServerDoc();
+              if (fresh && unconfirmedRef.current.some((sent) => sameContent(sent, fresh))) {
+                // Our own earlier save reached the server but its response was lost. Continue from
+                // that version; the loop below saves anything newer.
+                versionRef.current = fresh.version;
+                lastAttemptRef.current = undefined;
+                unconfirmedRef.current = [];
+                if (!suppressRef.current) onPersistedRef.current(fresh);
+                adopted = true;
+                return true;
+              }
+              // Another tab or session saved this document in the meantime. Never overwrite their
+              // work: raise the recovery banner and stop autosaving until the user picks a version.
+              setSaveState('error');
+              conflictRef.current = true;
+              setServerDoc(fresh);
+              setRecoveryConflict(true);
+              return false;
+            }
             setSaveState('error');
-            if (!suppressRef.current) toast.error(`Couldn't save “${title.trim() || 'Untitled document'}”: ${errorMessage(error)}`);
+            if (suppressRef.current) return false;
+            toast.error(`Couldn't save “${title.trim() || 'Untitled document'}”: ${errorMessage(error)}`);
             return false;
           }
         })();
@@ -324,10 +419,11 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         const saved = await task;
         if (savingPromiseRef.current === task) savingPromiseRef.current = null;
 
+        if (adopted) continue;
         if (!saved || !force) return saved;
       }
     },
-    [doc.id, preserveDraft],
+    [doc.id, loadServerDoc, preserveDraft],
   );
 
   const markDirty = useCallback(() => {
@@ -343,6 +439,66 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   const markDirtyRef = useRef(markDirty);
   markDirtyRef.current = markDirty;
 
+  const syncTimerRef = useRef<number | null>(null);
+
+  const sync = useCallback(async (duringDialog = false): Promise<void> => {
+    if (suppressRef.current) return;
+    let fresh: Doc;
+    try {
+      fresh = await api.getDoc(doc.id);
+    } catch {
+      return; // The next message, focus or save tries again.
+    }
+    // A save in progress settles first: it either includes this version or reports a conflict.
+    while (savingPromiseRef.current) await savingPromiseRef.current;
+
+    const editor = editorInstanceRef.current;
+    if (!editor || editor.isDestroyed || !editor.markdown || suppressRef.current) return;
+    if (conflictRef.current) {
+      setServerDocFailed(false);
+      setServerDoc((current) => (current && current.version >= fresh.version ? current : fresh));
+      return;
+    }
+    if (fresh.version <= versionRef.current) return;
+    if (dirtyRef.current) {
+      // Saving now is rejected as outdated, which keeps these edits and raises the conflict banner.
+      await flush(true);
+      return;
+    }
+    if (!duringDialog && document.querySelector('[aria-modal="true"]')) {
+      // Changing the document could close a screenshot that is being edited.
+      if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = window.setTimeout(() => void sync(), DIALOG_RETRY_MS);
+      return;
+    }
+
+    const parsed = editor.markdown.parse(fresh.markdown);
+    if (!parsed.content?.length) parsed.content = [{ type: 'paragraph' }];
+    const transaction = replaceDocument(editor.state, editor.schema.nodeFromJSON(parsed));
+    if (transaction) {
+      // Not an edit by this user: do not save it, make it undoable or add links to it.
+      transaction.setMeta('preventUpdate', true).setMeta('addToHistory', false).setMeta('preventAutolink', true);
+      editor.view.dispatch(transaction);
+      setWordCount(countWords(editor.getText()));
+      setLinkChip(null);
+    }
+    titleValueRef.current = fresh.title;
+    setTitle(fresh.title);
+    versionRef.current = fresh.version;
+    // A restore in another tab can change screenshot edits too.
+    notifyThisTab({ type: 'image' });
+  }, [doc.id, flush]);
+
+  useEffect(() => () => {
+    if (syncTimerRef.current !== null) window.clearTimeout(syncTimerRef.current);
+  }, []);
+
+  /** A saved screenshot edit is recorded by saving the document on top of its latest version. */
+  const handleScreenshotEdited = useCallback(async () => {
+    await sync(true);
+    markDirtyRef.current();
+  }, [sync]);
+
   const flushPending = useCallback(async () => {
     while (!suppressRef.current) {
       if (pendingUploadsRef.current.size) await Promise.all(pendingUploadsRef.current);
@@ -356,6 +512,9 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     ref,
     () => ({
       flush: flushPending,
+      isBlockedByConflict: () => conflictRef.current,
+      hasUnsavedEdits: () => dirtyRef.current || savingPromiseRef.current !== null || pendingUploadsRef.current.size > 0,
+      sync: () => sync(),
       discard() {
         suppressRef.current = true;
         if (timerRef.current !== null) {
@@ -368,7 +527,7 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         if (dirtyRef.current) markDirtyRef.current();
       },
     }),
-    [flushPending],
+    [flushPending, sync],
   );
 
   // Save a recovery copy synchronously before an unload can interrupt the request.
@@ -486,10 +645,27 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         // Replaced by the NoSpell* variants below (same nodes, plus spellcheck="false").
         codeBlock: false,
         code: false,
+        // Replaced by ExitableBlockquote (same node, plus Enter-escape behavior).
+        blockquote: false,
+        // Link is configured separately below with app-specific options; avoid a duplicate.
+        link: false,
+        // Replaced by the Folio* variants, which survive a Markdown round trip.
+        paragraph: false,
+        listItem: false,
+        orderedList: false,
+        // Not present in v2 and unused here — keep the schema/markdown surface identical to v2.
+        underline: false,
+        // v2 StarterKit had no trailing node. A trailing empty paragraph would add a trailing
+        // "\n\n" on serialize and break markdown round-trip for docs ending in a blockquote/table.
+        trailingNode: false,
       }),
-      NoSpellCodeBlock,
+      FolioParagraph,
+      FolioListItem,
+      FolioOrderedList,
+      ExitableBlockquote,
+      HighlightedCodeBlock,
       NoSpellCode,
-      Link.configure({
+      Link.extend(linkMarkdown).configure({
         openOnClick: false,
         autolink: true,
         linkOnPaste: true,
@@ -503,26 +679,22 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       TableHeader,
       TableCell,
       TaskList,
-      TaskItem.configure({ nested: true }),
-      Image,
+      FolioTaskItem.configure({ nested: true }),
+      // Saving the document records the screenshot edit as its own version.
+      Image.configure({ onEdited: () => void handleScreenshotEdited() }),
       ImageUploadPositions,
-      Markdown.configure({
-        // GFM-style markdown is produced for everything the serializer understands. `html: true`
-        // only acts as a safety net: structures markdown cannot express (e.g. a table cell with
-        // several paragraphs) fall back to HTML instead of degrading to a `[table]` placeholder.
-        html: true,
-        tightLists: true,
-        linkify: false,
-        breaks: false,
-      }),
+      FolioMarkdown,
     ],
-    [],
+    [handleScreenshotEdited],
   );
 
   const editor = useEditor({
     extensions,
     content: draft?.markdown ?? doc.markdown,
+    contentType: 'markdown',
     immediatelyRender: false,
+    // The toolbar reads the selection and active marks while rendering.
+    shouldRerenderOnTransaction: true,
     editorProps: {
       attributes: {
         class: 'tiptap',
@@ -576,25 +748,34 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   }, [doc.id, storedDraft, draft]);
 
   function keepRecoveredDraft() {
-    savedVersionRef.current = doc.updatedAt;
+    if (!serverDoc) return;
+    // Overwriting the server is now safe: expectedVersion matches the server's current version.
+    versionRef.current = serverDoc.version;
+    keepPreviousRef.current = true;
     lastAttemptRef.current = undefined;
+    unconfirmedRef.current = [];
     conflictRef.current = false;
     setRecoveryConflict(false);
+    setServerDoc(null);
     void flush(true);
   }
 
   function useServerCopy() {
-    if (!editor) return;
-    editor.commands.setContent(doc.markdown, false);
+    const server = serverDoc;
+    if (!editor || !server) return;
+    editor.commands.setContent(server.markdown, { contentType: 'markdown', emitUpdate: false });
     setWordCount(countWords(editor.getText()));
-    titleValueRef.current = doc.title;
-    setTitle(doc.title);
+    titleValueRef.current = server.title;
+    setTitle(server.title);
     dirtyRef.current = false;
     conflictRef.current = false;
     lastAttemptRef.current = undefined;
-    savedVersionRef.current = doc.updatedAt;
+    unconfirmedRef.current = [];
+    versionRef.current = server.version;
+    keepPreviousRef.current = false;
     hasDraftCopyRef.current = false;
     setRecoveryConflict(false);
+    setServerDoc(null);
     setSaveState('saved');
     clearDocDraft(doc.id);
   }
@@ -663,6 +844,35 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     },
     [],
   );
+
+  /**
+   * Clicking the empty page area below the content. When the document ends with a block that
+   * isn't a paragraph (a trailing blockquote has `margin-bottom: 0`, so there is nothing below
+   * it to click into), the click would otherwise do nothing and the caret stays stuck inside
+   * that block. Instead, put the caret in a fresh paragraph at the very end, so normal text can
+   * follow the block.
+   */
+  const handlePageClick = useCallback((event: ReactMouseEvent<HTMLElement>) => {
+    const editor = editorInstanceRef.current;
+    if (!editor) return;
+    // Only the page's own padding below the content — clicks landing on the title, chips or
+    // content itself have other targets (or sit above the content's bottom edge).
+    if (event.target !== event.currentTarget) return;
+    if (event.clientY <= editor.view.dom.getBoundingClientRect().bottom) return;
+    event.preventDefault();
+    editor
+      .chain()
+      .command(({ tr, dispatch }) => {
+        const last = tr.doc.lastChild;
+        if (!dispatch || !last || last.type.name === 'paragraph') return true;
+        const paragraphType = tr.doc.type.schema.nodes.paragraph;
+        if (!paragraphType) return true;
+        tr.insert(tr.doc.content.size, paragraphType.create());
+        return true;
+      })
+      .focus('end', { scrollIntoView: true })
+      .run();
+  }, []);
 
   useEffect(() => {
     if (!linkChip) return;
@@ -762,13 +972,25 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         sidebarOpen={sidebarOpen}
         rightSlot={
           <>
-            {api.pdfExports && <ExportControl docId={doc.id} save={flushPending} />}
+            <button type="button" className="tb-btn" aria-label="Version history" aria-haspopup="dialog" title="Version history" disabled={!editor} onClick={() => setHistoryOpen(true)}>
+              <History size={17} aria-hidden="true" />
+            </button>
+            <ExportControl docId={doc.id} save={flushPending} blocked={() => conflictRef.current} />
             <span className="save-slot" aria-live="polite" title="Changes are saved automatically">
               {saveIndicator}
             </span>
           </>
         }
       />
+      {historyOpen && (
+        <VersionHistory
+          docId={doc.id}
+          extensions={extensions}
+          save={flushPending}
+          onClose={() => setHistoryOpen(false)}
+          onRestored={onRestored}
+        />
+      )}
       <input
         ref={fileInputRef}
         type="file"
@@ -781,13 +1003,21 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       />
 
       <div className="editor-scroll">
-        <main className="doc-page" ref={pageRef}>
+        <main className="doc-page" ref={pageRef} onClick={handlePageClick}>
           {recoveryConflict && (
             <section className="draft-recovery" aria-label="Recovered draft">
-              <p>A newer copy is on the server. Your recovered draft is open here.</p>
+              <p>
+                {serverDoc === doc
+                  ? 'A newer copy is on the server. Your recovered draft is open here.'
+                  : 'This document changed on the server while you were editing. Your latest edits are open here.'}
+                {serverDocFailed && ' The server copy could not be loaded.'}
+              </p>
               <div>
-                <button type="button" className="btn btn-primary btn-sm" onClick={keepRecoveredDraft} disabled={!editor}>Save draft</button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={useServerCopy} disabled={!editor}>Use server copy</button>
+                <button type="button" className="btn btn-primary btn-sm" onClick={keepRecoveredDraft} disabled={!editor || !serverDoc}>Save draft</button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={useServerCopy} disabled={!editor || !serverDoc}>Use server copy</button>
+                {serverDocFailed && (
+                  <button type="button" className="btn btn-secondary btn-sm" onClick={() => void loadServerDoc().then(setServerDoc)}>Try again</button>
+                )}
               </div>
             </section>
           )}

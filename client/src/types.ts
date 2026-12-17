@@ -45,7 +45,16 @@ export type Doc = {
   markdown: string;
   createdAt: string;
   updatedAt: string;
+  /** Monotonic counter bumped on every write; used as the autosave concurrency token. */
+  version: number;
 };
+
+export type DocVersionSummary = Pick<Doc, 'version' | 'title' | 'updatedAt'> & { restoredFromVersion: number | null };
+/** Screenshot edits by image ID, as they were when the version was saved. */
+export type VersionImages = Record<string, UpdateImageMetaInput>;
+/** `images` is null for versions saved before screenshot edits were recorded. */
+export type DocVersion = DocVersionSummary & Pick<Doc, 'markdown'> & { images: VersionImages | null };
+export type DocVersionPage = { items: DocVersionSummary[]; nextBefore: number | null };
 
 export type CreateDocInput = {
   title?: string;
@@ -55,6 +64,14 @@ export type CreateDocInput = {
 export type UpdateDocInput = {
   title?: string;
   markdown: string;
+  /**
+   * Optimistic-concurrency token: the document version the caller last saw. When it no longer
+   * matches the server copy, the write is rejected with 409 instead of silently overwriting
+   * newer work.
+   */
+  expectedVersion?: number;
+  /** Keep the replaced version in history even when it is a recent autosave. */
+  keepPrevious?: boolean;
 };
 
 export type ImageUpload = {
@@ -90,7 +107,7 @@ export type PdfExport = {
   downloadUrl: string | null;
 };
 
-/** Error thrown by every API implementation; `status` mirrors the HTTP status code. */
+/** Error thrown by every API call; `status` mirrors the HTTP status code. */
 export class ApiError extends Error {
   readonly status: number;
 

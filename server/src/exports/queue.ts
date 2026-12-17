@@ -40,6 +40,9 @@ export function createExportQueue(db: Database.Database, dataDirectory: string) 
   `);
 
   const get = db.prepare<[string], Job>('SELECT id, status, snapshot, result, error FROM export_jobs WHERE id = ?');
+  const isLeased = db.prepare<[string, number]>(`
+    SELECT 1 FROM export_jobs WHERE id = ? AND status = 'rendering' AND lease_until > ?
+  `);
   const list = db.prepare<[], JobSummary>(`
     SELECT id, status, error, json_extract(snapshot, '$.title') AS title
     FROM export_jobs ORDER BY created_at DESC, rowid DESC LIMIT 30
@@ -79,11 +82,37 @@ export function createExportQueue(db: Database.Database, dataDirectory: string) 
     WHERE id = ? AND status = 'failed' RETURNING id, status, snapshot, result, error
   `);
 
+  // Removes leftover files from earlier render attempts (or a lost race where the result was
+  // never published): everything except `keep` is dropped. The snapshot's hard-linked image
+  // originals must survive — the renderer fetches them by id during rendering. A missing folder
+  // is fine.
+  function pruneFolder(id: string, keep: ReadonlySet<string>): void {
+    try {
+      for (const entry of readdirSync(folder(id), { withFileTypes: true })) {
+        if (!entry.isFile()) continue;
+        if (keep.has(entry.name)) continue;
+        rmSync(join(folder(id), entry.name), { force: true });
+      }
+    } catch {
+      // The folder may not exist yet; the worker creates it through the snapshot.
+    }
+  }
+
   // Snapshot creation uses the same write lock, so recovery sees only committed snapshots.
   db.transaction(() => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
-      if (entry.isDirectory() && /^exp_[\da-f-]{36}$/.test(entry.name) && !get.get(entry.name)) {
-        rmSync(folder(entry.name), { recursive: true, force: true });
+      if (entry.isDirectory() && /^exp_[\da-f-]{36}$/.test(entry.name)) {
+        const job = get.get(entry.name);
+        if (!job) {
+          rmSync(folder(entry.name), { recursive: true, force: true });
+          continue;
+        }
+        // Another worker is still writing here. `claim` cleans up if it stops before finishing.
+        if (isLeased.get(entry.name, Date.now())) continue;
+        const snapshot = JSON.parse(job.snapshot) as ExportSnapshot;
+        const keep = new Set(snapshot.images.map((image) => image.id));
+        if (job.status === 'ready' && job.result) keep.add(job.result);
+        pruneFolder(entry.name, keep);
       }
     }
   }).immediate();
@@ -94,7 +123,13 @@ export function createExportQueue(db: Database.Database, dataDirectory: string) 
     if (!job) return undefined;
     const token = randomUUID();
     acquire.run(token, now + LEASE_MS, job.id);
-    return { id: job.id, token, snapshot: JSON.parse(job.snapshot) as ExportSnapshot };
+    // A superseded attempt (lost lease or a crashed worker) leaves token-named files behind; the
+    // new token would never reuse them, so drop them now to keep job folders from growing.
+    const snapshot = JSON.parse(job.snapshot) as ExportSnapshot;
+    const keep = new Set([`${token}.partial`, `${token}.pdf`]);
+    for (const image of snapshot.images) keep.add(image.id);
+    pruneFolder(job.id, keep);
+    return { id: job.id, token, snapshot };
   });
 
   return {

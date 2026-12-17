@@ -7,26 +7,30 @@
  */
 import { Node, mergeAttributes } from '@tiptap/core';
 import { ReactNodeViewRenderer } from '@tiptap/react';
-import type { MarkdownNodeSpec } from 'tiptap-markdown';
+import { NodeSelection, Plugin, PluginKey } from '@tiptap/pm/state';
 import DocImage from '../components/DocImage';
+import { imageMarkdown } from './markdown';
+import type { VersionImages } from '../types';
 
-const imageMarkdown: MarkdownNodeSpec = {
-  serialize(state, node) {
-    const alt = state.esc(typeof node.attrs.alt === 'string' ? node.attrs.alt : '');
-    const src = String(node.attrs.src ?? '').replace(/[()]/g, '\\$&');
-    const rawTitle = typeof node.attrs.title === 'string' ? node.attrs.title : '';
-    const title = rawTitle ? ` "${rawTitle.replace(/"/g, '\\"')}"` : '';
-    state.write(`![${alt}](${src}${title})`);
-    state.closeBlock(node);
-  },
+export type ImageOptions = {
+  /** Called after a screenshot's annotations or crop were saved. */
+  onEdited: (() => void) | null;
+  /** Show these edits instead of the current ones, for previews of older versions. */
+  versionImages: VersionImages | null;
 };
 
-export const Image = Node.create({
+export const Image = Node.create<ImageOptions>({
   name: 'image',
   group: 'block',
   atom: true,
   draggable: false,
   selectable: true,
+
+  ...imageMarkdown,
+
+  addOptions() {
+    return { onEdited: null, versionImages: null };
+  },
 
   addAttributes() {
     return {
@@ -48,7 +52,23 @@ export const Image = Node.create({
     return ReactNodeViewRenderer(DocImage);
   },
 
-  addStorage() {
-    return { markdown: imageMarkdown };
+  addProseMirrorPlugins() {
+    return [
+      new Plugin({
+        key: new PluginKey('imageSpaceGuard'),
+        props: {
+          handleKeyDown(view, event) {
+            if (event.key !== ' ' && event.key !== 'Spacebar') return false;
+            const { selection } = view.state;
+            if (!(selection instanceof NodeSelection) || selection.node.type.name !== 'image') return false;
+            // Let inner interactive controls (the view/edit/delete buttons) handle Space themselves.
+            const target = event.target as HTMLElement | null;
+            if (target?.closest('button, [role="button"], input, textarea, select, a[href]')) return false;
+            // Prevent Space from replacing the selected image node with a text space.
+            return true;
+          },
+        },
+      }),
+    ];
   },
 });

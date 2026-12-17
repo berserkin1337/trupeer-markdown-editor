@@ -6,8 +6,9 @@ import Sidebar from './components/Sidebar';
 import Editor, { type EditorHandle } from './components/Editor';
 import ConfirmDialog from './components/ConfirmDialog';
 import Toasts from './components/Toasts';
+import { onSync } from './lib/tabSync';
 import { toast } from './lib/toast';
-import { clearDocDraft } from './lib/docDraft';
+import { clearDocDraft, CONFLICT_BLOCKED_MESSAGE } from './lib/docDraft';
 
 const LAST_DOC_KEY = 'trupeer.lastDocId';
 
@@ -65,6 +66,11 @@ export default function App() {
   pendingDeleteRef.current = pendingDelete;
   const creatingRef = useRef(creating);
   creatingRef.current = creating;
+  const deletingRef = useRef(deleting);
+  deletingRef.current = deleting;
+  /** Bumped on every change made in this tab, to spot a list response that predates it. */
+  const localChangesRef = useRef(0);
+  const reportedDeletedRef = useRef<string | null>(null);
 
   /* -------------------------------------------------------------------------------------------- *
    * Loading documents
@@ -111,7 +117,13 @@ export default function App() {
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
     setSidebarOpen(false);
-    if ((await editorRef.current?.flush()) === false || loadSeqRef.current !== seq) return;
+    const flushed = await editorRef.current?.flush();
+    if (flushed === false || loadSeqRef.current !== seq) {
+      if (flushed === false && editorRef.current?.isBlockedByConflict()) {
+        toast.error(CONFLICT_BLOCKED_MESSAGE);
+      }
+      return;
+    }
     setActiveId(id);
     setDoc(null);
     setDocLoading(true);
@@ -156,6 +168,7 @@ export default function App() {
    * ------------------------------------------------------------------------------------------ */
 
   const handlePersisted = useCallback((updated: Doc) => {
+    localChangesRef.current += 1;
     setDocs((current) => {
       if (!current) return current;
       const exists = current.some((item) => item.id === updated.id);
@@ -163,6 +176,15 @@ export default function App() {
       return sortSummaries(next);
     });
   }, []);
+
+  const handleRestored = useCallback((restored: Doc) => {
+    handlePersisted(restored);
+    if (activeIdRef.current === restored.id) {
+      setDoc(restored);
+      setTitleFocusTick((tick) => tick + 1);
+    }
+    toast.success('Version restored.');
+  }, [handlePersisted]);
 
   const handleCreateRef = useRef<() => Promise<void>>(async () => {});
 
@@ -173,10 +195,24 @@ export default function App() {
     setCreating(true);
     setSidebarOpen(false);
     try {
-      if ((await editorRef.current?.flush()) === false || loadSeqRef.current !== seq) return;
+      const flushed = await editorRef.current?.flush();
+      if (flushed === false || loadSeqRef.current !== seq) {
+        if (flushed === false && editorRef.current?.isBlockedByConflict()) {
+          toast.error(CONFLICT_BLOCKED_MESSAGE);
+        }
+        return;
+      }
       const created = await api.createDoc({ title: 'Untitled document', markdown: '' });
+      localChangesRef.current += 1;
       setDocs((current) => sortSummaries([toSummary(created), ...(current ?? [])]));
-      if (loadSeqRef.current !== seq || (await editorRef.current?.flush()) === false || loadSeqRef.current !== seq) return;
+      if (loadSeqRef.current !== seq) return;
+      const settled = await editorRef.current?.flush();
+      if (settled === false || loadSeqRef.current !== seq) {
+        if (settled === false && editorRef.current?.isBlockedByConflict()) {
+          toast.error(CONFLICT_BLOCKED_MESSAGE);
+        }
+        return;
+      }
       loadSeqRef.current += 1;
       setActiveId(created.id);
       setDoc(created);
@@ -204,6 +240,7 @@ export default function App() {
     try {
       await api.deleteDoc(target.id);
       clearDocDraft(target.id);
+      localChangesRef.current += 1;
       const remaining = (docsRef.current ?? []).filter((item) => item.id !== target.id);
       setDocs(remaining);
       toast.success(`Deleted “${displayTitle(target)}”`);
@@ -228,6 +265,70 @@ export default function App() {
     }
   }
 
+  /* -------------------------------------------------------------------------------------------- *
+   * Sync with other tabs (messages) and other devices (checked when this tab regains focus)
+   * ------------------------------------------------------------------------------------------ */
+
+  async function refreshList(): Promise<void> {
+    if (!docsRef.current || listError) return;
+    let list: DocSummary[];
+    let changes: number;
+    try {
+      do {
+        changes = localChangesRef.current;
+        list = await api.listDocs();
+      } while (changes !== localChangesRef.current);
+    } catch {
+      return; // The next message or focus tries again.
+    }
+    const remaining = sortSummaries(list);
+    setDocs(remaining);
+
+    const id = activeIdRef.current;
+    if (!id || deletingRef.current || remaining.some((item) => item.id === id)) return;
+    if (editorRef.current?.hasUnsavedEdits()) {
+      // Leave the edits on screen so they can be copied elsewhere.
+      if (reportedDeletedRef.current !== id) toast.error('This document was deleted in another tab. Copy your unsaved edits before leaving it.');
+      reportedDeletedRef.current = id;
+      return;
+    }
+    editorRef.current?.discard();
+    clearDocDraft(id);
+    toast.info('This document was deleted in another tab.');
+    if (remaining[0]) {
+      void openDoc(remaining[0].id);
+    } else {
+      loadSeqRef.current += 1;
+      setActiveId(null);
+      setDoc(null);
+      setDocLoading(false);
+      setLoadError(null);
+      writeLastDocId(null);
+    }
+  }
+  const refreshListRef = useRef(refreshList);
+  refreshListRef.current = refreshList;
+
+  useEffect(() => {
+    const unsubscribe = onSync((message) => {
+      if (message.type !== 'doc') return;
+      void refreshListRef.current();
+      if (message.id === activeIdRef.current) void editorRef.current?.sync();
+    });
+    const onFocus = () => {
+      if (document.visibilityState !== 'visible') return;
+      void refreshListRef.current();
+      void editorRef.current?.sync();
+    };
+    window.addEventListener('focus', onFocus);
+    document.addEventListener('visibilitychange', onFocus);
+    return () => {
+      unsubscribe();
+      window.removeEventListener('focus', onFocus);
+      document.removeEventListener('visibilitychange', onFocus);
+    };
+  }, []);
+
   const retryBootstrap = () => {
     setDocs(null);
     setListError(null);
@@ -245,7 +346,7 @@ export default function App() {
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
       if (!mod || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'n') return;
-      if (document.body.classList.contains('modal-open') || pendingDeleteRef.current) return;
+      if (document.querySelector('[aria-modal="true"]') || document.body.classList.contains('modal-open') || pendingDeleteRef.current) return;
       event.preventDefault();
       void handleCreateRef.current();
     };
@@ -309,11 +410,12 @@ export default function App() {
   } else {
     mainContent = (
       <Editor
-        key={doc.id}
+        key={`${doc.id}:${doc.version}`}
         ref={editorRef}
         doc={doc}
         focusTitleTick={titleFocusTick}
         onPersisted={handlePersisted}
+        onRestored={handleRestored}
         onOpenSidebar={() => setSidebarOpen(true)}
         sidebarOpen={sidebarOpen}
       />

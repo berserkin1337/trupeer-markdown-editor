@@ -1,14 +1,12 @@
-/**
- * Real HTTP implementation of the API contract (PLAN.md "HTTP API"). It is not used while
- * `USE_MOCK` in api.ts is true, but it is complete: flip the switch (or run with USE_REAL_API=1)
- * and the rest of the app keeps working unchanged.
- */
+/** HTTP implementation of the API contract (PLAN.md "HTTP API"). */
 import type { Api } from './api';
 import {
   ApiError,
   type CreateDocInput,
   type Doc,
   type DocSummary,
+  type DocVersion,
+  type DocVersionPage,
   type ImageMeta,
   type ImageUpload,
   type PdfExport,
@@ -37,7 +35,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   return (await response.json()) as T;
 }
 
-export const pdfApi = {
+export const pdfExports = {
   list: () => request<PdfExport[]>('/api/exports'),
   start: (id: string) => request<PdfExport>(`/api/docs/${encodeURIComponent(id)}/exports`, { method: 'POST' }),
   retry: (id: string) => request<PdfExport>(`/api/exports/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
@@ -66,6 +64,19 @@ export const httpApi: Api = {
 
   updateDoc(id: string, input: UpdateDocInput): Promise<Doc> {
     return request<Doc>(`/api/docs/${encodeURIComponent(id)}`, jsonInit('PUT', input));
+  },
+
+  listDocVersions(id: string, before?: number): Promise<DocVersionPage> {
+    const query = before === undefined ? '' : `?before=${before}`;
+    return request<DocVersionPage>(`/api/docs/${encodeURIComponent(id)}/versions${query}`);
+  },
+
+  getDocVersion(id: string, version: number): Promise<DocVersion> {
+    return request<DocVersion>(`/api/docs/${encodeURIComponent(id)}/versions/${version}`);
+  },
+
+  restoreDocVersion(id: string, version: number, expectedVersion: number): Promise<Doc> {
+    return request<Doc>(`/api/docs/${encodeURIComponent(id)}/versions/${version}/restore`, jsonInit('POST', { expectedVersion }));
   },
 
   deleteDoc(id: string): Promise<void> {

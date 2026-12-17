@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
@@ -54,6 +54,27 @@ test('export snapshots and queued work survive restart and a stale worker cannot
   } finally {
     worker?.close();
     api.close();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+test('opening the store keeps files of an export that another worker is rendering', () => {
+  const directory = mkdtempSync(join(tmpdir(), 'folio-exports-test-'));
+  const worker = openStore(directory);
+  try {
+    const doc = worker.createDoc({ title: 'Busy', markdown: 'Text' });
+    const { id } = worker.createExport(doc.id);
+    const { token } = worker.exportQueue.claim();
+    const partial = join(worker.exportQueue.folder(id), `${token}.partial`);
+    writeFileSync(partial, 'pdf');
+    openStore(directory).close();
+    assert.equal(existsSync(partial), true);
+
+    assert.equal(worker.exportQueue.fail(id, token, 'Stopped'), true);
+    openStore(directory).close();
+    assert.equal(existsSync(partial), false);
+  } finally {
+    worker.close();
     rmSync(directory, { recursive: true, force: true });
   }
 });

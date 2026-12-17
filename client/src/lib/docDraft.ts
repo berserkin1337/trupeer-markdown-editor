@@ -1,9 +1,14 @@
 import type { Doc } from '../types';
 
 export type DocContent = Pick<Doc, 'title' | 'markdown'>;
-export type DocDraft = DocContent & { baseUpdatedAt: string; pending?: DocContent };
+export type DocDraft = DocContent & { baseVersion: number; pending?: DocContent };
 
-const key = (id: string) => `folio.draft.v1.${id}`;
+/** Shown when an action needs a save but the recovered-draft / save-conflict banner must be resolved first. */
+export const CONFLICT_BLOCKED_MESSAGE = 'Resolve the recovered draft first — save it or switch to the server copy.';
+
+// v2: drafts now track the document version counter instead of updatedAt, so older drafts are
+// intentionally discarded rather than misread.
+const key = (id: string) => `folio.draft.v2.${id}`;
 
 export function sameContent(first: DocContent, second: DocContent): boolean {
   return first.title === second.title && first.markdown === second.markdown;
@@ -19,11 +24,11 @@ export function readDocDraft(id: string): DocDraft | undefined {
     const raw = sessionStorage.getItem(key(id));
     if (raw === null) return undefined;
     const value: unknown = JSON.parse(raw);
-    if (!isContent(value) || !('baseUpdatedAt' in value) || typeof value.baseUpdatedAt !== 'string') return undefined;
+    if (!isContent(value) || !('baseVersion' in value) || typeof value.baseVersion !== 'number') return undefined;
     return {
       title: value.title,
       markdown: value.markdown,
-      baseUpdatedAt: value.baseUpdatedAt,
+      baseVersion: value.baseVersion,
       pending: 'pending' in value && isContent(value.pending) ? value.pending : undefined,
     };
   } catch {

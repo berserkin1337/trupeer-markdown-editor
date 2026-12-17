@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
-import { Download, FileDown, History, Loader2 } from 'lucide-react';
+import { Download, FileDown, List, Loader2 } from 'lucide-react';
 import { pdfExports } from '../api';
+import { CONFLICT_BLOCKED_MESSAGE } from '../lib/docDraft';
 import { toast } from '../lib/toast';
 import { errorMessage, type PdfExport } from '../types';
 
@@ -15,21 +16,36 @@ function isPending(job: PdfExport): boolean {
   return job.status === 'queued' || job.status === 'rendering';
 }
 
-export default function ExportControl({ docId, save }: { docId: string; save: () => Promise<boolean> }) {
+function triggerDownload(url: string): void {
+  // Use a hidden iframe so the attachment download works even after the async export wait.
+  const iframe = document.createElement('iframe');
+  iframe.style.display = 'none';
+  iframe.setAttribute('aria-hidden', 'true');
+  iframe.src = url;
+  document.body.append(iframe);
+  window.setTimeout(() => iframe.remove(), 60_000);
+}
+
+export default function ExportControl({
+  docId,
+  save,
+  blocked,
+}: {
+  docId: string;
+  save: () => Promise<boolean>;
+  blocked?: () => boolean;
+}) {
   const [starting, setStarting] = useState(false);
   const [jobs, setJobs] = useState<PdfExport[]>([]);
   const [refresh, setRefresh] = useState(0);
   const [loadError, setLoadError] = useState(false);
 
   useEffect(() => {
-    const api = pdfExports;
-    if (!api) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     async function poll() {
-      if (!api) return;
       try {
-        const latest = await api.list();
+        const latest = await pdfExports.list();
         if (cancelled) return;
         setJobs(latest);
         setLoadError(false);
@@ -47,24 +63,50 @@ export default function ExportControl({ docId, save }: { docId: string; save: ()
     };
   }, [refresh]);
 
+  async function waitForDownload(id: string): Promise<void> {
+    for (let attempt = 0; attempt < 120; attempt++) {
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      let latest: PdfExport[];
+      try {
+        latest = await pdfExports.list();
+      } catch {
+        // A failed status check says nothing about the export itself; keep checking.
+        continue;
+      }
+      setJobs(latest);
+      const job = latest.find((entry) => entry.id === id);
+      if (!job) throw new Error('Export job was not found.');
+      if (job.status === 'ready' && job.downloadUrl) {
+        triggerDownload(job.downloadUrl);
+        toast.success('PDF downloaded.');
+        return;
+      }
+      if (job.status === 'failed') throw new Error(job.error ?? 'PDF export failed.');
+    }
+    toast.info('The PDF is still being prepared. Download it from Export history when it is ready.');
+  }
+
   async function start() {
-    if (!pdfExports || starting) return;
+    if (starting) return;
     setStarting(true);
     try {
-      if (!(await save())) return;
+      if (!(await save())) {
+        if (blocked?.()) toast.error(CONFLICT_BLOCKED_MESSAGE);
+        return;
+      }
       const job = await pdfExports.start(docId);
       setJobs((current) => [job, ...current.filter(({ id }) => id !== job.id)]);
       setRefresh((value) => value + 1);
-      toast.info('PDF export queued. You can keep editing.');
+      toast.info('Exporting PDF…');
+      await waitForDownload(job.id);
     } catch (error) {
-      toast.error(`Couldn't start the export. ${errorMessage(error)}`);
+      toast.error(`Couldn't export the PDF. ${errorMessage(error)}`);
     } finally {
       setStarting(false);
     }
   }
 
   async function retry(id: string) {
-    if (!pdfExports) return;
     try {
       const job = await pdfExports.retry(id);
       setJobs((current) => current.map((previous) => previous.id === id ? job : previous));
@@ -85,7 +127,7 @@ export default function ExportControl({ docId, save }: { docId: string; save: ()
         if (event.currentTarget.open) setRefresh((value) => value + 1);
       }}>
         <summary className="tb-btn" aria-label={`PDF exports${pending ? `, ${pending} in progress` : ''}`} title="PDF exports">
-          {pending ? <Loader2 size={17} className="spin" /> : <History size={17} />}
+          {pending ? <Loader2 size={17} className="spin" /> : <List size={17} />}
         </summary>
         <section className="pdf-history-panel" aria-label="PDF exports">
           <h2>PDF exports</h2>

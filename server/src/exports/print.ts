@@ -39,7 +39,11 @@ export async function renderPdf(browser: Browser, snapshot: ExportSnapshot, fold
   const title = snapshot.title.trim();
   const images = new Map(snapshot.images.map((image) => [image.id, image]));
   const context = await browser.newContext({ locale: 'en-US', timezoneId: 'UTC', serviceWorkers: 'block' });
-  const timeout = setTimeout(() => { void context.close().catch(() => {}); }, 60_000);
+  // The watchdog aborts runaway renders, but the budget must scale with the document: every
+  // screenshot is decoded, rasterized at full resolution and converted to a PNG data URL, so a
+  // large document can legitimately take far longer than a small one.
+  const budgetMs = Math.min(600_000, 60_000 + 30_000 * snapshot.images.length);
+  const timeout = setTimeout(() => { void context.close().catch(() => {}); }, budgetMs);
   try {
     await context.route('**/*', async (route) => {
       const url = new URL(route.request().url());

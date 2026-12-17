@@ -21,11 +21,25 @@ export type Doc = {
   markdown: string;
   createdAt: string;
   updatedAt: string;
+  /** Monotonic counter bumped on every write; the optimistic-concurrency token is this value. */
+  version: number;
 };
 
 export type DocSummary = Pick<Doc, 'id' | 'title' | 'updatedAt'>;
+export type DocVersionSummary = Pick<Doc, 'version' | 'title' | 'updatedAt'> & { restoredFromVersion: number | null };
+/** Screenshot edits by image ID, as they were when the version was saved. */
+export type VersionImages = Record<string, ImageEdits>;
+/** `images` is null for versions saved before screenshot edits were recorded. */
+export type DocVersion = DocVersionSummary & Pick<Doc, 'markdown'> & { images: VersionImages | null };
+export type DocVersionPage = { items: DocVersionSummary[]; nextBefore: number | null };
 export type CreateDoc = { title?: string; markdown?: string };
-export type UpdateDoc = { title?: string; markdown: string };
+export type UpdateDoc = {
+  title?: string;
+  markdown: string;
+  expectedVersion?: number;
+  /** Keep the replaced version in history even when it is a recent autosave. */
+  keepPrevious?: boolean;
+};
 
 export type ImageUpload = {
   id: string;
@@ -90,7 +104,20 @@ export function readCreateDoc(fields: Fields): CreateDoc {
 export function readUpdateDoc(fields: Fields): UpdateDoc {
   const { title, markdown } = readCreateDoc(fields);
   if (markdown === undefined) badRequest('markdown must be a string.');
-  return { title, markdown };
+  const expectedVersion = fields.expectedVersion === undefined
+    ? undefined
+    : numberField(fields, 'expectedVersion');
+  if (fields.keepPrevious !== undefined && typeof fields.keepPrevious !== 'boolean') {
+    badRequest('keepPrevious must be a boolean.');
+  }
+  return { title, markdown, expectedVersion, keepPrevious: fields.keepPrevious };
+}
+
+export function readVersionNumber(value: unknown, label: string): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
+    badRequest(`${label} must be a positive integer.`);
+  }
+  return value;
 }
 
 function numberField(fields: Fields, key: string, positive = false): number {

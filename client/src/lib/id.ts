@@ -11,14 +11,6 @@ export function newId(size = 21): string {
   return id;
 }
 
-export function newDocId(): string {
-  return newId(16);
-}
-
-export function newImageId(): string {
-  return newId(16);
-}
-
 export function newAnnotationId(): string {
   return newId(10);
 }

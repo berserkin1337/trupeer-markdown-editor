@@ -29,16 +29,23 @@ try {
 const app = createApp(store, resolve(serverDirectory, '../client/dist'));
 const workers = new Set<ReturnType<typeof fork>>();
 let stopping = false;
+let workerRestartDelay = 1_000;
 
 function startWorker(): void {
   if (stopping) return;
   const entry = new URL(import.meta.url.endsWith('.ts') ? './worker.ts' : './worker.js', import.meta.url);
   const worker = fork(fileURLToPath(entry), { env: { ...process.env, FOLIO_DATA_DIR: dataDirectory } });
+  const startedAt = Date.now();
   workers.add(worker);
   worker.on('error', (error) => console.error('PDF worker error', error));
-  worker.once('exit', () => {
+  worker.once('exit', (code) => {
     workers.delete(worker);
-    if (!stopping) setTimeout(startWorker, 1_000).unref();
+    if (stopping) return;
+    // A worker that dies soon after boot (missing build, bad config) would otherwise crash-loop
+    // forever; back off exponentially and reset once a worker has run stably for a while.
+    if (code === 0 || Date.now() - startedAt > 15_000) workerRestartDelay = 1_000;
+    else workerRestartDelay = Math.min(workerRestartDelay * 2, 30_000);
+    setTimeout(startWorker, workerRestartDelay).unref();
   });
 }
 
