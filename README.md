@@ -28,3 +28,10 @@ Run `npm test` for everything: Markdown round trips, the API and export queue, a
 ## Current limits
 
 External image links export as alt text. Upload images to include their pixels in the PDF. Exported files stay in the local data directory, and draft recovery works within the browser tab that made the edits.
+
+## What I'd improve next
+
+- **Storage cleanup.** Expire old exports, and remove images that no document or saved version uses.
+- **Merging conflicts.** Show the differences between two copies and merge edits that don't overlap, instead of asking the user to choose one.
+- **PDF page breaks.** Avoid leaving a single code line or table row alone at the bottom of a page.
+- **External images.** Copy linked images into local storage when they are added, so they appear in the PDF and exports stay repeatable.
