@@ -339,13 +339,18 @@ export default function App() {
   };
 
   /* -------------------------------------------------------------------------------------------- *
-   * Global shortcut: Cmd/Ctrl+N → new document (not while the screenshot editor is open)
+   * Global shortcut: Cmd+Option+N / Ctrl+Alt+N → new document (not while the screenshot editor is
+   * open). Browsers reserve plain Cmd/Ctrl+N for "New window" and pages can't override it; it is
+   * still accepted for the windows that do pass it on (e.g. an installed app).
    * -------------------------------------------------------------------------------------------- */
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       const mod = event.metaKey || event.ctrlKey;
-      if (!mod || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'n') return;
+      // Option turns N into a dead key on macOS, so match the physical key there. Elsewhere match only
+      // the letter: AltGr reports as Ctrl+Alt, and AltGr+N types "ń" or "ñ" on some layouts.
+      const isN = event.key.toLowerCase() === 'n' || (event.metaKey && event.altKey && event.code === 'KeyN');
+      if (!mod || !isN || event.shiftKey) return;
       if (document.querySelector('[aria-modal="true"]') || document.body.classList.contains('modal-open') || pendingDeleteRef.current) return;
       event.preventDefault();
       void handleCreateRef.current();

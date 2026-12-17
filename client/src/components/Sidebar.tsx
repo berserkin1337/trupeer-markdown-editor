@@ -3,7 +3,7 @@ import { createPortal } from 'react-dom';
 import { FileText, Loader2, PenLine, Plus, Trash2, X } from 'lucide-react';
 import type { DocSummary } from '../types';
 import { absoluteTime, relativeTime } from '../lib/time';
-import { modShortcut } from '../lib/platform';
+import { modShortcut, NEW_DOC_SHORTCUT } from '../lib/platform';
 import { useModalFocus } from '../lib/useModalFocus';
 
 const DRAWER_MEDIA = '(max-width: 900px)';
@@ -78,7 +78,7 @@ export default function Sidebar({ docs, activeId, open, creating, onClose, onSel
       <button type="button" className="new-doc-btn" onClick={onCreate} disabled={creating}>
         {creating ? <Loader2 size={16} className="spin" aria-hidden="true" /> : <Plus size={16} aria-hidden="true" />}
         <span>New document</span>
-        <kbd>{modShortcut('n')}</kbd>
+        <kbd>{NEW_DOC_SHORTCUT}</kbd>
       </button>
 
       <div className="sidebar-section">
@@ -141,7 +141,7 @@ export default function Sidebar({ docs, activeId, open, creating, onClose, onSel
       <div className="sidebar-foot">
         <div className="sidebar-foot-row">
           <span>New document</span>
-          <kbd>{modShortcut('n')}</kbd>
+          <kbd>{NEW_DOC_SHORTCUT}</kbd>
         </div>
         <div className="sidebar-foot-row">
           <span>Save now</span>

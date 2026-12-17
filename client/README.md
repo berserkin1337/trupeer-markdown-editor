@@ -25,7 +25,7 @@ npm run preview    # serve the production build on :4173
 
 ## What's in the app
 
-- **Sidebar** — document list (newest updated first, relative time), _New document_ (`⌘/Ctrl+N`),
+- **Sidebar** — document list (newest updated first, relative time), _New document_ (`⌥⌘N` / `Ctrl+Alt+N`),
   hover delete with confirmation, mobile drawer.
 - **WYSIWYG editor** — TipTap 3 + `@tiptap/markdown`. Inline formatting as you type: headings, lists,
   quotes, code fences, `[text](address)` links, and tables (type a `| a | b |` line, then
@@ -65,7 +65,7 @@ npm run preview    # serve the production build on :4173
 
 | Where | Keys | Action |
 | --- | --- | --- |
-| App | `⌘/Ctrl+N` | New document |
+| App | `⌥⌘N` / `Ctrl+Alt+N` | New document |
 | App | `⌘/Ctrl+S` | Save now (forced flush) |
 | Screenshot editor | `V R O A T B C` | Select, Rectangle, Ellipse, Arrow, Text, Blur, Crop |
 | Screenshot editor | `⌘/Ctrl+Z` / `⌘/Ctrl+Shift+Z` (or `Ctrl+Y`) | Undo / Redo |
