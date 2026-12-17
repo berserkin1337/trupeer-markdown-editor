@@ -347,3 +347,17 @@ test('frequent autosaves share a history entry without losing useful restore poi
   save();
   assert.deepEqual(versions(), [13, 12, 11, 10, 9, 8, 6, 1]);
 });
+
+test('a configured password protects everything except the health check', async (t) => {
+  const { store } = fixture(t);
+  const app = createApp(store, undefined, 'secret');
+  const signIn = (password) => ({ headers: { Authorization: `Basic ${btoa(`folio:${password}`)}` } });
+  await responseJson(await app.request('/api/health'));
+  for (const path of ['/', '/api/docs', '/api/exports']) {
+    const denied = await app.request(path);
+    assert.match(denied.headers.get('WWW-Authenticate') ?? '', /^Basic/);
+    await responseJson(denied, 401);
+  }
+  await responseJson(await app.request('/api/docs', signIn('wrong')), 401);
+  await responseJson(await app.request('/api/docs', signIn('secret')));
+});

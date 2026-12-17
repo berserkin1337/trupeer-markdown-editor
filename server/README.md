@@ -36,5 +36,6 @@ Use `FOLIO_CHROMIUM_PATH` to select a local Chromium executable. The renderer us
 - `server/data/uploads/` holds the original image files.
 - `FOLIO_DATA_DIR` overrides the storage directory. Keep both the SQLite database and uploads on the same persistent volume when deploying in a container.
 - `HOST` and `PORT` override the default bind address of `127.0.0.1:4000`.
+- `FOLIO_PASSWORD` requires a password, with the username `folio`, for everything except `/api/health`. Set it whenever the server is reachable from the internet.
 
 Image uploads accept PNG, JPEG, WebP, and GIF. The multipart request limit is 50 MiB and the JSON request limit is 8 MiB. Deleting a document detaches its images so references in other documents still resolve. Deleting an image through its endpoint removes its metadata and original file.

@@ -26,7 +26,7 @@ try {
   throw error;
 }
 
-const app = createApp(store, resolve(serverDirectory, '../client/dist'));
+const app = createApp(store, resolve(serverDirectory, '../client/dist'), process.env.FOLIO_PASSWORD);
 const workers = new Set<ReturnType<typeof fork>>();
 let stopping = false;
 let workerRestartDelay = 1_000;

@@ -1,0 +1,12 @@
+.git
+.claude
+**/.claude
+.backup-*
+**/node_modules
+**/dist
+server/data
+**/.env*
+**/.DS_Store
+*.log
+*.pdf
+*.zip
