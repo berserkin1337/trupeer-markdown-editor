@@ -123,7 +123,7 @@ src/
     docDraft.ts            tab-local recovery copy of unsaved edits
     tabSync.ts             announces saves to other tabs
     replaceDocument.ts     swaps in a newer copy without losing the cursor
-    href.ts, id.ts, platform.ts, time.ts, toast.ts, useModalFocus.ts
+    href.ts, id.ts, platform.ts, time.ts, toast.ts, useFontsLoaded.ts, useModalFocus.ts
 ```
 
 ## Markdown round-trip notes

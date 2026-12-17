@@ -22,6 +22,7 @@ import type { Tool } from '../lib/editorState';
 import { modShortcut } from '../lib/platform';
 import { clamp } from '../lib/render';
 import { toast } from '../lib/toast';
+import { useFontsLoaded } from '../lib/useFontsLoaded';
 import { useModalFocus } from '../lib/useModalFocus';
 import ConfirmDialog from './ConfirmDialog';
 import PropertiesPanel from './screenshot/PropertiesPanel';
@@ -61,6 +62,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
   const shellRef = useRef<HTMLDivElement>(null);
   const konvaRef = useRef<Konva.Stage>(null);
   useModalFocus(modalRef);
+  useFontsLoaded(); // Labels are drawn and measured again with the right font.
 
   useEffect(() => {
     const previousOverflow = document.body.style.overflow;

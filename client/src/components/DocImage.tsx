@@ -7,6 +7,7 @@ import type { ImageOptions } from '../extensions/Image';
 import { getViewport, renderFittedToCanvas } from '../lib/render';
 import { onSync } from '../lib/tabSync';
 import { toast } from '../lib/toast';
+import { useFontsLoaded } from '../lib/useFontsLoaded';
 import ImageViewer from './ImageViewer';
 
 /** Loaded on demand: the editor and Konva are a large part of the app that reading and writing never need. */
@@ -56,6 +57,7 @@ function ApiImage({ imageId, alt, selected, editable, versionEdits, onEdited, on
   /** Counts changes made elsewhere, such as in another tab. */
   const [syncTick, setSyncTick] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const fontsLoaded = useFontsLoaded();
 
   useEffect(() => {
     if (versionEdits) return;
@@ -151,7 +153,7 @@ function ApiImage({ imageId, alt, selected, editable, versionEdits, onEdited, on
     });
     observer.observe(canvas);
     return () => observer.disconnect();
-  }, [draw]);
+  }, [draw, fontsLoaded]);
 
   const viewport = meta ? getViewport(meta.crop, meta.width, meta.height) : null;
   const ratio = viewport ? `${viewport.w} / ${viewport.h}` : '16 / 9';

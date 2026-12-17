@@ -63,6 +63,11 @@ body {
   overflow: hidden;
 }
 
+/* Canvas text inherits this from the page, which would make screenshot labels narrower than in the PDF. */
+canvas {
+  letter-spacing: normal;
+}
+
 button,
 input,
 textarea {

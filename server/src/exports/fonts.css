@@ -1,0 +1,10 @@
+/* Document text uses one file per weight: Chromium embeds variable fonts in PDFs as Type 3 glyphs,
+   which are larger and slower to draw. */
+@import '@fontsource/inter/400.css';
+@import '@fontsource/inter/400-italic.css';
+@import '@fontsource/inter/600.css';
+@import '@fontsource/inter/600-italic.css';
+@import '@fontsource/inter/700.css';
+@import '@fontsource/inter/700-italic.css';
+/* Screenshot labels are drawn into the image with the editor's own font. */
+@import '../../../client/src/fonts.css';

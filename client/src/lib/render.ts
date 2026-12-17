@@ -8,7 +8,8 @@
  */
 import type { Annotation, Crop, Rect } from '../types';
 
-export const FONT_FAMILY = 'Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
+/** Must be a family from fonts.css, so that labels look the same on every computer and in the PDF. */
+export const FONT_FAMILY = '"Inter Variable", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif';
 const FONT_WEIGHT = 600;
 export const LINE_HEIGHT = 1.3;
 /** Fill opacity used when a rect/ellipse carries an optional `fill` hex color. */
@@ -16,6 +17,12 @@ const FILL_ALPHA = 0.2;
 
 export function annotationFont(fontSize: number): string {
   return `${FONT_WEIGHT} ${fontSize}px ${FONT_FAMILY}`;
+}
+
+/** Loads the font files that these labels need. The PDF export draws each screenshot only once, so it waits for this. */
+export async function loadLabelFonts(annotations: Annotation[]): Promise<void> {
+  await Promise.all(annotations.map((annotation) =>
+    annotation.type === 'text' ? document.fonts.load(annotationFont(16), annotation.text) : null));
 }
 
 export function clamp(value: number, min: number, max: number): number {

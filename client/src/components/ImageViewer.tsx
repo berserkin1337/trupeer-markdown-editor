@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { Pencil, Trash2, X } from 'lucide-react';
 import { getViewport, renderFittedToCanvas } from '../lib/render';
+import { useFontsLoaded } from '../lib/useFontsLoaded';
 import { useModalFocus } from '../lib/useModalFocus';
 import type { ImageMeta } from '../types';
 
@@ -26,6 +27,7 @@ export default function ImageViewer({ meta, image, alt, onClose, onEdit, onDelet
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const fontsLoaded = useFontsLoaded();
   useModalFocus(rootRef);
 
   useEffect(() => {
@@ -69,7 +71,7 @@ export default function ImageViewer({ meta, image, alt, onClose, onEdit, onDelet
     const observer = new ResizeObserver(() => draw());
     observer.observe(stage);
     return () => observer.disconnect();
-  }, [draw]);
+  }, [draw, fontsLoaded]);
 
   return createPortal(
     <div

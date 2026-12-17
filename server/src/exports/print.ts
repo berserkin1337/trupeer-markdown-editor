@@ -7,7 +7,7 @@ import type { ExportSnapshot } from './queue.js';
 const ORIGIN = 'https://folio-export.invalid';
 const styles = `
   @page { size: A4; margin: 17mm 16mm; }
-  body { margin: 0; font: 10.5pt/1.5 'Inter Variable', Arial, sans-serif; color: #171717; }
+  body { margin: 0; font: 10.5pt/1.5 'Inter', Arial, sans-serif; color: #171717; }
   h1, h2, h3, h4, h5, h6 { font-weight: 600; line-height: 1.25; letter-spacing: -.02em; break-after: avoid; margin: 1.25em 0 .45em; }
   h1 { font-size: 17.5pt; font-weight: 700; }
   h2 { font-size: 14.5pt; }
@@ -36,6 +36,7 @@ const styles = `
 `;
 
 type CanvasRenderer = {
+  loadLabelFonts(annotations: Annotation[]): Promise<void>;
   getViewport(crop: Crop, width: number, height: number): NonNullable<Crop>;
   drawScene(ctx: CanvasRenderingContext2D, image: HTMLImageElement, width: number, height: number, annotations: Annotation[], viewport: NonNullable<Crop>): void;
 };
@@ -79,8 +80,14 @@ export async function renderPdf(browser: Browser, snapshot: ExportSnapshot, fold
         const meta = byId.get(target.dataset.imageId ?? '');
         if (!meta) throw new Error('A screenshot is missing from the export snapshot.');
         const image = new Image();
-        image.src = `/images/${meta.id}`;
-        await image.decode();
+        // Wait for load, not decode(): decode() keeps every bitmap in memory, so it fails on small
+        // servers once a document has several screenshots. Drawing and printing decode as needed.
+        await new Promise((resolve, reject) => {
+          image.onload = resolve;
+          image.onerror = () => reject(new Error('Could not load a screenshot.'));
+          image.src = `/images/${meta.id}`;
+        });
+        await paint.loadLabelFonts(meta.annotations);
         const viewport = paint.getViewport(meta.crop, meta.width, meta.height);
         const { w, h } = viewport;
         const canvas = document.createElement('canvas');
@@ -90,10 +97,14 @@ export async function renderPdf(browser: Browser, snapshot: ExportSnapshot, fold
         if (!ctx) throw new Error('Could not initialize the screenshot renderer.');
         ctx.scale(canvas.width / w, canvas.height / h);
         paint.drawScene(ctx, image, meta.width, meta.height, meta.annotations, viewport);
-        target.src = canvas.toDataURL('image/png');
-        if (target.src === 'data:,') throw new Error('Screenshot exceeds the renderer canvas size.');
+        const rendered = canvas.toDataURL('image/png');
+        if (rendered === 'data:,') throw new Error('Screenshot exceeds the renderer canvas size.');
         target.className = 'export-screenshot';
-        await target.decode();
+        await new Promise((resolve, reject) => {
+          target.onload = resolve;
+          target.onerror = () => reject(new Error('Could not load a rendered screenshot.'));
+          target.src = rendered;
+        });
       }
       await document.fonts.ready;
       // Keep header words whole unless that would push the table past the printable width

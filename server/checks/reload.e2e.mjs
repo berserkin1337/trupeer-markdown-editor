@@ -225,6 +225,8 @@ test('PDF export embeds an annotated screenshot at its saved crop size', { timeo
   assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
   // Chromium leaves image dictionaries readable even when it compresses the pixel stream.
   assert.match(pdf.toString('latin1'), /\/Subtype \/Image\b[^>]*\/Width 101\s*\/Height 119\b/);
+  assert.match(pdf.toString('latin1'), /\/BaseFont \/\w+\+Inter/);
+  assert.doesNotMatch(pdf.toString('latin1'), /\/Subtype \/Type3\b/);
 });
 
 test('a screenshot edit becomes a version that can be previewed and restored', { timeout: 30_000 }, async (t) => {
@@ -564,6 +566,55 @@ test('adding a table row or column moves the caret into it', { timeout: 20_000 }
   assert.deepEqual((await cells())[3], ['', '', '', '']);
   await page.keyboard.press('ControlOrMeta+z');
   assert.deepEqual(await cells(), before);
+});
+
+test('screenshot labels are redrawn once their font has loaded, and match the PDF', { timeout: 30_000 }, async (t) => {
+  const { page, editor, doc, store } = await fixture(t);
+  const bytes = readFileSync(new URL('../../samples/03-checkout-visual-audit/images/payment-state-diagram.png', import.meta.url));
+  const image = store.createImage(readOriginalImage(bytes, 'payment.png'));
+  // The Cyrillic letters are in a font file that nothing else on the page loads.
+  store.updateImage(image.id, { crop: null, annotations: [{ id: 'label', type: 'text', x: 100, y: 100, text: 'Label Привет', fontSize: 160, color: '#f00000' }] });
+  store.updateDoc(doc.id, { markdown: `![Payment](/api/images/${image.id})` });
+
+  const pixels = () => editor.locator('canvas').evaluate((canvas) => canvas.toDataURL());
+  let allowFonts;
+  const fontsAllowed = new Promise((done) => { allowFonts = done; });
+  await page.route('**/*.woff2', async (route) => { await fontsAllowed; await route.continue(); });
+  await page.reload();
+  // Wait until the label has been drawn with the fallback font.
+  await page.waitForFunction(() => {
+    const canvas = document.querySelector('.tiptap canvas');
+    const data = canvas?.width ? canvas.getContext('2d').getImageData(0, 0, canvas.width, canvas.height / 2).data : [];
+    return data.some((value, index) => index % 4 === 0 && value > 200 && data[index + 1] < 20 && data[index + 2] < 20 && data[index + 3] > 200);
+  });
+  const fallback = await pixels();
+  allowFonts();
+  await page.waitForFunction((before) => document.querySelector('.tiptap canvas').toDataURL() !== before, fallback);
+  await page.evaluate(() => document.fonts.ready);
+  await page.evaluate(() => new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done))));
+  const loaded = await pixels();
+
+  // The PDF export draws with this same script, on a page of its own.
+  await page.addScriptTag({ content: readFileSync(new URL('../dist/print-renderer.js', import.meta.url), 'utf8') });
+  const expected = await editor.locator('canvas').evaluate(async (shown, id) => {
+    const { url, width, height, annotations, crop } = await (await fetch(`/api/images/${id}/meta`)).json();
+    const original = new Image();
+    original.src = url;
+    await original.decode();
+    const canvas = document.createElement('canvas');
+    document.body.append(canvas); // For the app's font smoothing, which only changes the edges of letters.
+    globalThis.FolioImageRenderer.renderFittedToCanvas(canvas, original, width, height, annotations, crop, shown.clientWidth, devicePixelRatio);
+    canvas.remove();
+    return canvas.toDataURL();
+  }, image.id);
+  assert.ok(loaded === expected, 'the label in the document differs from the one in the PDF');
+
+  // With the fonts already there, the first drawing is the final one.
+  const width = await editor.locator('canvas').evaluate((canvas) => canvas.clientWidth);
+  await page.setViewportSize({ width: 700, height: 720 });
+  await page.waitForFunction((before) => document.querySelector('.tiptap canvas').clientWidth !== before, width);
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.waitForFunction((expected) => document.querySelector('.tiptap canvas').toDataURL() === expected, loaded);
 });
 
 test('opening a document with screenshots makes no failing requests', { timeout: 20_000 }, async (t) => {
