@@ -1,5 +1,7 @@
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { TextSelection } from '@tiptap/pm/state';
+import { selectedRect, TableMap } from '@tiptap/pm/tables';
 import type { Editor } from '@tiptap/react';
 import {
   Bold,
@@ -34,6 +36,23 @@ type Props = {
   sidebarOpen: boolean;
   rightSlot?: ReactNode;
 };
+
+/** Adds a row below or a column to the right, and moves the caret into it, ready for typing. */
+function insertInTable(editor: Editor, kind: 'row' | 'column') {
+  const { tableStart, top, bottom, right } = selectedRect(editor.state);
+  const [row, column] = kind === 'row' ? [bottom, 0] : [top, right];
+  const chain = editor.chain().focus();
+  (kind === 'row' ? chain.addRowAfter() : chain.addColumnAfter())
+    .command(({ tr }) => {
+      const table = tr.doc.nodeAt(tableStart - 1);
+      if (!table) return false;
+      const cell = tableStart + TableMap.get(table).positionAt(row, column, table);
+      tr.setSelection(TextSelection.near(tr.doc.resolve(cell + 1)));
+      return true;
+    })
+    .scrollIntoView()
+    .run();
+}
 
 type ToolButtonProps = {
   label: string;
@@ -283,10 +302,10 @@ export default function Toolbar({ editor, uploading, onPickImages, onOpenSidebar
           <span className="tb-subbar-label">
             <Table2 size={14} aria-hidden="true" /> Table
           </span>
-          <button type="button" className="tb-chip" onMouseDown={(event) => event.preventDefault()} onClick={() => editor.chain().focus().addRowAfter().run()}>
+          <button type="button" className="tb-chip" onMouseDown={(event) => event.preventDefault()} onClick={() => insertInTable(editor, 'row')}>
             <Plus size={13} aria-hidden="true" /> Row
           </button>
-          <button type="button" className="tb-chip" onMouseDown={(event) => event.preventDefault()} onClick={() => editor.chain().focus().addColumnAfter().run()}>
+          <button type="button" className="tb-chip" onMouseDown={(event) => event.preventDefault()} onClick={() => insertInTable(editor, 'column')}>
             <Plus size={13} aria-hidden="true" /> Column
           </button>
           <span className="tb-subbar-sep" aria-hidden="true" />

@@ -529,6 +529,43 @@ test('typed links and tables convert and are saved as Markdown', { timeout: 30_0
   assert.equal(await editor.locator('table').count(), 0);
 });
 
+test('adding a table row or column moves the caret into it', { timeout: 20_000 }, async (t) => {
+  const { page, editor } = await fixture(t);
+  const actions = page.getByRole('group', { name: 'Table actions' });
+  const add = (name) => actions.getByRole('button', { name, exact: true }).click();
+  const cells = () => editor.locator('tr').evaluateAll((rows) => rows.map((row) => [...row.cells].map((cell) => cell.innerText.trim())));
+  await editor.evaluate((element) => element.editor.commands.setContent(
+    '<p>Before</p><table><tr><th>A</th><th>B</th></tr><tr><td>1</td><td>2</td></tr><tr><td>3</td><td>4</td></tr></table>', true));
+
+  // From the middle of the table, and from its last column.
+  await editor.locator('td', { hasText: '2' }).click();
+  await add('Row');
+  await page.keyboard.type('new row');
+  assert.deepEqual(await cells(), [['A', 'B'], ['1', '2'], ['new row', ''], ['3', '4']]);
+  await editor.locator('td', { hasText: '4' }).click();
+  await add('Column');
+  await page.keyboard.type('new column');
+  assert.deepEqual(await cells(), [['A', 'B', ''], ['1', '2', ''], ['new row', '', ''], ['3', '4', 'new column']]);
+
+  // From the header, and from the last row.
+  await editor.locator('th', { hasText: 'A' }).click();
+  await add('Column');
+  await page.keyboard.type('header');
+  assert.deepEqual((await cells())[0], ['A', 'header', 'B', '']);
+  await editor.locator('td', { hasText: '3' }).click();
+  await add('Row');
+  await page.keyboard.type('last');
+  assert.deepEqual((await cells()).at(-1), ['last', '', '', '']);
+
+  // Several selected rows: the new one goes below the selection. One undo removes it.
+  await editor.locator('td', { hasText: '1' }).dragTo(editor.locator('td', { hasText: 'new row' }));
+  const before = await cells();
+  await add('Row');
+  assert.deepEqual((await cells())[3], ['', '', '', '']);
+  await page.keyboard.press('ControlOrMeta+z');
+  assert.deepEqual(await cells(), before);
+});
+
 test('opening a document with screenshots makes no failing requests', { timeout: 20_000 }, async (t) => {
   const { page, editor, store } = await fixture(t);
   const bytes = readFileSync(new URL('../../samples/03-checkout-visual-audit/images/payment-state-diagram.png', import.meta.url));
