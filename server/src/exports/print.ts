@@ -7,34 +7,40 @@ import type { ExportSnapshot } from './queue.js';
 const ORIGIN = 'https://folio-export.invalid';
 const styles = `
   @page { size: A4; margin: 17mm 16mm; }
-  body { margin: 0; font: 10.5pt/1.5 Arial, sans-serif; color: #171827; }
-  .document-title { font-size: 22pt; margin: 0 0 7mm; }
-  h1, h2, h3, h4, h5, h6 { line-height: 1.2; break-after: avoid; margin: 1.25em 0 .45em; }
-  h1 { font-size: 17pt; }
-  h2 { font-size: 14pt; }
-  h3 { font-size: 12pt; }
+  body { margin: 0; font: 10.5pt/1.5 'Inter Variable', Arial, sans-serif; color: #171717; }
+  h1, h2, h3, h4, h5, h6 { font-weight: 600; line-height: 1.25; letter-spacing: -.02em; break-after: avoid; margin: 1.25em 0 .45em; }
+  h1 { font-size: 17.5pt; font-weight: 700; }
+  h2 { font-size: 14.5pt; }
+  h3 { font-size: 12.5pt; }
+  .document-title { font-size: 23pt; font-weight: 700; line-height: 1.2; letter-spacing: -.025em; margin: 0 0 6mm; padding-bottom: 5mm; border-bottom: 1px solid #e8e8e8; }
   p, ul, ol, dl, blockquote, pre, table { margin: .65em 0; }
   p, li { orphans: 2; widows: 2; }
-  a { color: #4338ca; }
-  code { font: .9em monospace; background: #f1f1f5; }
-  pre { padding: 8pt; background: #f1f1f5; white-space: pre-wrap; overflow-wrap: anywhere; }
+  li.task { position: relative; list-style: none; }
+  li.task::before { content: ''; position: absolute; left: -15pt; top: 2.6pt; box-sizing: border-box; width: 9.5pt; height: 9.5pt; border: 1pt solid #a3a3a3; border-radius: 2.5pt; }
+  li.task.done { color: #696969; text-decoration: line-through; }
+  li.task.done::before { border-color: #2563eb; background: #2563eb; }
+  li.task.done::after { content: ''; position: absolute; left: -11.8pt; top: 4.3pt; width: 2.2pt; height: 4.4pt; border: solid #fff; border-width: 0 1.2pt 1.2pt 0; transform: rotate(45deg); }
+  a { color: #2563eb; }
+  code { font: .9em monospace; background: #f3f3f3; }
+  pre { padding: 8pt; background: #f3f3f3; white-space: pre-wrap; overflow-wrap: anywhere; }
   pre code { background: none; }
-  blockquote { border-left: 2pt solid #6366f1; padding: 1pt 0 1pt 9pt; }
+  blockquote { border: 1px solid #d6e3fb; border-radius: 9pt; background: #eff4fd; color: #1d4ed8; padding: 5pt 12pt; }
   table { border-collapse: collapse; width: 100%; font-size: 9pt; }
   thead { display: table-header-group; }
   tr { break-inside: avoid; }
-  th, td { border: 1px solid #dddde7; padding: 5pt; text-align: left; overflow-wrap: anywhere; }
-  th { background: #f1f1f5; }
+  th, td { border: 1px solid #e0e0e0; padding: 5pt; text-align: left; overflow-wrap: anywhere; }
+  th { background: #f3f3f3; }
+  table:not(.too-wide) th { overflow-wrap: break-word; }
   .export-screenshot, p:has(> .export-screenshot:only-child) { break-inside: avoid; }
   .export-screenshot { display: block; width: auto; height: auto; max-width: 100%; max-height: 230mm; margin: .65em auto; }
 `;
 
 type CanvasRenderer = {
-  getViewport(crop: Crop, width: number, height: number): { w: number; h: number };
-  drawScene(ctx: CanvasRenderingContext2D, image: HTMLImageElement, width: number, height: number, annotations: Annotation[], crop: Crop): void;
+  getViewport(crop: Crop, width: number, height: number): NonNullable<Crop>;
+  drawScene(ctx: CanvasRenderingContext2D, image: HTMLImageElement, width: number, height: number, annotations: Annotation[], viewport: NonNullable<Crop>): void;
 };
 
-export async function renderPdf(browser: Browser, snapshot: ExportSnapshot, folder: string, renderer: string): Promise<Buffer> {
+export async function renderPdf(browser: Browser, snapshot: ExportSnapshot, folder: string, renderer: string, fonts: string): Promise<Buffer> {
   const { html } = renderExportMarkup(snapshot.markdown);
   const title = snapshot.title.trim();
   const images = new Map(snapshot.images.map((image) => [image.id, image]));
@@ -48,7 +54,7 @@ export async function renderPdf(browser: Browser, snapshot: ExportSnapshot, fold
     await context.route('**/*', async (route) => {
       const url = new URL(route.request().url());
       if (url.origin === ORIGIN && url.pathname === '/') {
-        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html><html lang="en"><meta charset="utf-8"><style>${styles}</style><body><header></header><main>${html}</main></body></html>` });
+        return route.fulfill({ contentType: 'text/html; charset=utf-8', body: `<!doctype html><html lang="en"><meta charset="utf-8"><style>${fonts}${styles}</style><body><header></header><main>${html}</main></body></html>` });
       }
       const id = url.origin === ORIGIN ? /^\/images\/([\w-]+)$/.exec(url.pathname)?.[1] : undefined;
       const image = id && images.get(id);
@@ -75,20 +81,29 @@ export async function renderPdf(browser: Browser, snapshot: ExportSnapshot, fold
         const image = new Image();
         image.src = `/images/${meta.id}`;
         await image.decode();
-        const { w, h } = paint.getViewport(meta.crop, meta.width, meta.height);
+        const viewport = paint.getViewport(meta.crop, meta.width, meta.height);
+        const { w, h } = viewport;
         const canvas = document.createElement('canvas');
         canvas.width = Math.max(1, Math.round(w));
         canvas.height = Math.max(1, Math.round(h));
         const ctx = canvas.getContext('2d');
         if (!ctx) throw new Error('Could not initialize the screenshot renderer.');
         ctx.scale(canvas.width / w, canvas.height / h);
-        paint.drawScene(ctx, image, meta.width, meta.height, meta.annotations, meta.crop);
+        paint.drawScene(ctx, image, meta.width, meta.height, meta.annotations, viewport);
         target.src = canvas.toDataURL('image/png');
         if (target.src === 'data:,') throw new Error('Screenshot exceeds the renderer canvas size.');
         target.className = 'export-screenshot';
         await target.decode();
       }
       await document.fonts.ready;
+      // Keep header words whole unless that would push the table past the printable width
+      // (A4 less the @page margins).
+      const main = document.querySelector('main')!;
+      main.style.width = '178mm';
+      for (const table of main.querySelectorAll('table')) {
+        if (table.offsetWidth > table.parentElement!.clientWidth + 1) table.classList.add('too-wide');
+      }
+      main.style.width = '';
     }, { title, images: snapshot.images });
     return await page.pdf({ preferCSSPageSize: true, printBackground: true });
   } finally {

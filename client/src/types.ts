@@ -1,7 +1,7 @@
 /**
  * Shared types for the Markdown & Screenshot Editor.
  *
- * The Annotation / Crop section is the canonical JSON contract from PLAN.md — coordinates are
+ * The Annotation / Crop section is the canonical JSON contract from API.md — coordinates are
  * ALWAYS in original-image pixel space. Do not change these shapes without updating the server.
  */
 
@@ -30,7 +30,7 @@ export type Rect = { x: number; y: number; w: number; h: number };
 export type Point = { x: number; y: number };
 
 /* ------------------------------------------------------------------------------------------------
- * HTTP API contract (PLAN.md "HTTP API"). These mirror the JSON bodies exactly.
+ * HTTP API contract (API.md "HTTP API"). These mirror the JSON bodies exactly.
  * ---------------------------------------------------------------------------------------------- */
 
 export type DocSummary = {

@@ -1,9 +1,8 @@
 /**
  * Single source of truth for rendering screenshots + annotations + crop.
  *
- * Both the document view (DocImage, via `renderFittedToCanvas`) and the screenshot editor modal
- * (which calls `drawScene` with `showFull: true`) go through `drawScene`, so pixelation, arrow
- * heads, text metrics, fills and stroke handling are guaranteed to be identical everywhere.
+ * The document view and PDF export use `drawScene`. The screenshot editor's Konva scene uses the
+ * same `drawAnnotation` function for text, shapes, and pixelation.
  *
  * Everything is drawn non-destructively from the original image + JSON; nothing is ever baked in.
  */
@@ -14,7 +13,6 @@ const FONT_WEIGHT = 600;
 export const LINE_HEIGHT = 1.3;
 /** Fill opacity used when a rect/ellipse carries an optional `fill` hex color. */
 const FILL_ALPHA = 0.2;
-const CROP_SCRIM = 'rgba(15, 18, 30, 0.55)';
 
 export function annotationFont(fontSize: number): string {
   return `${FONT_WEIGHT} ${fontSize}px ${FONT_FAMILY}`;
@@ -51,20 +49,9 @@ export function getViewport(crop: Crop, imageWidth: number, imageHeight: number)
   return { x, y, w, h };
 }
 
-export type SceneOptions = {
-  /**
-   * Editor mode: draw the whole original image and dim the area outside `crop` instead of
-   * cropping, so annotations and the crop rectangle stay adjustable.
-   */
-  showFull?: boolean;
-};
-
 /**
- * Draws the scene (image + annotations + crop) into `ctx`.
- *
- * The caller sets a transform that maps original-image pixel coordinates to device pixels.
- * Rendering order: base image, then annotations (each offset against the crop origin via the
- * context translation), then — in `showFull` mode — the crop scrim.
+ * Draws the image and its annotations into `ctx`, cropped. The caller sets a transform that maps
+ * original-image pixel coordinates to device pixels.
  */
 export function drawScene(
   ctx: CanvasRenderingContext2D,
@@ -72,37 +59,21 @@ export function drawScene(
   imageWidth: number,
   imageHeight: number,
   annotations: Annotation[],
-  crop: Crop,
-  options: SceneOptions = {},
+  viewport: Rect,
 ): void {
-  const showFull = options.showFull === true;
-  const viewport = showFull ? { x: 0, y: 0, w: imageWidth, h: imageHeight } : getViewport(crop, imageWidth, imageHeight);
-
   ctx.save();
   ctx.translate(-viewport.x, -viewport.y);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = 'high';
   ctx.drawImage(image, 0, 0, imageWidth, imageHeight);
-
   for (const annotation of annotations) {
     drawAnnotation(ctx, image, imageWidth, imageHeight, annotation);
   }
   ctx.restore();
-
-  if (showFull && crop) {
-    const c = getViewport(crop, imageWidth, imageHeight);
-    ctx.save();
-    ctx.fillStyle = CROP_SCRIM;
-    ctx.beginPath();
-    ctx.rect(0, 0, imageWidth, imageHeight);
-    ctx.rect(c.x, c.y, c.w, c.h);
-    ctx.fill('evenodd');
-    ctx.restore();
-  }
 }
 
 /** Draws one annotation in original-image pixel-space (ctx is already translated by the crop origin). */
-function drawAnnotation(
+export function drawAnnotation(
   ctx: CanvasRenderingContext2D,
   image: CanvasImageSource,
   imageWidth: number,
@@ -314,6 +285,6 @@ export function renderFittedToCanvas(
   ctx.clearRect(0, 0, backingWidth, backingHeight);
   const scale = backingWidth / viewport.w;
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  drawScene(ctx, image, imageWidth, imageHeight, annotations, crop);
+  drawScene(ctx, image, imageWidth, imageHeight, annotations, viewport);
   ctx.setTransform(1, 0, 0, 1, 0, 0);
 }

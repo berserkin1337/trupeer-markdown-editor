@@ -6,12 +6,22 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { test } from 'node:test';
 import { serve } from '@hono/node-server';
-import { chromium } from 'playwright';
+import { chromium, firefox, webkit } from 'playwright';
 import { createApp } from '../dist/app.js';
 import { openStore } from '../dist/db.js';
+import { renderPdf } from '../dist/exports/print.js';
 import { readOriginalImage } from '../dist/image.js';
 
 const clientDirectory = fileURLToPath(new URL('../../client/dist', import.meta.url));
+
+/** Set FOLIO_TEST_BROWSER to firefox or webkit to run these checks there. */
+function launchBrowser() {
+  const name = process.env.FOLIO_TEST_BROWSER ?? 'chromium';
+  if (name === 'chromium') return chromium.launch({ executablePath: process.env.FOLIO_CHROMIUM_PATH });
+  const type = { firefox, webkit }[name];
+  if (!type) throw new Error(`Unknown FOLIO_TEST_BROWSER: ${name}`);
+  return type.launch();
+}
 
 async function fixture(t) {
   const directory = await mkdtemp(join(tmpdir(), 'folio-reload-test-'));
@@ -30,7 +40,7 @@ async function fixture(t) {
     server = serve({ fetch: app.fetch, port: 0, hostname: '127.0.0.1' }, ({ port }) => done(`http://127.0.0.1:${port}`));
     server.once('error', reject);
   });
-  browser = await chromium.launch({ executablePath: process.env.FOLIO_CHROMIUM_PATH });
+  browser = await launchBrowser();
   const page = await (await browser.newContext()).newPage();
   await page.goto(base);
   const editor = page.locator('.tiptap.ProseMirror');
@@ -189,6 +199,34 @@ test('a failed status check does not fail a PDF export', { timeout: 20_000 }, as
   assert.equal(await page.getByText("Couldn't export the PDF").count(), 0);
 });
 
+test('PDF export embeds an annotated screenshot at its saved crop size', { timeout: 20_000 }, async (t) => {
+  const directory = await mkdtemp(join(tmpdir(), 'folio-pdf-test-'));
+  const store = openStore(directory);
+  let browser;
+  t.after(async () => {
+    await browser?.close();
+    store.close();
+    await rm(directory, { recursive: true, force: true });
+  });
+
+  const bytes = readFileSync(new URL('../../samples/03-checkout-visual-audit/images/payment-state-diagram.png', import.meta.url));
+  const image = store.createImage(readOriginalImage(bytes, 'payment.png'));
+  const doc = store.createDoc({ title: 'PDF check', markdown: `![Payment](/api/images/${image.id})` });
+  store.updateImage(image.id, {
+    crop: { x: 30, y: 40, w: 101, h: 119 },
+    annotations: [{ id: 'box', type: 'rect', x: 45, y: 55, w: 40, h: 60, strokeWidth: 3, color: '#f00000' }],
+  });
+  const job = store.createExport(doc.id);
+  const renderer = readFileSync(new URL('../dist/print-renderer.js', import.meta.url), 'utf8');
+  const fonts = readFileSync(new URL('../dist/print-fonts.css', import.meta.url), 'utf8');
+  browser = await chromium.launch({ executablePath: process.env.FOLIO_CHROMIUM_PATH });
+
+  const pdf = await renderPdf(browser, JSON.parse(job.snapshot), store.exportQueue.folder(job.id), renderer, fonts);
+  assert.equal(pdf.subarray(0, 5).toString(), '%PDF-');
+  // Chromium leaves image dictionaries readable even when it compresses the pixel stream.
+  assert.match(pdf.toString('latin1'), /\/Subtype \/Image\b[^>]*\/Width 101\s*\/Height 119\b/);
+});
+
 test('a screenshot edit becomes a version that can be previewed and restored', { timeout: 30_000 }, async (t) => {
   const { page, doc, store } = await fixture(t);
   const file = new URL('../../samples/03-checkout-visual-audit/images/payment-state-diagram.png', import.meta.url);
@@ -235,6 +273,101 @@ test('a screenshot edit becomes a version that can be previewed and restored', {
   await page.getByRole('button', { name: 'Restore this version' }).click();
   await page.getByText('Version restored.').waitFor();
   assert.equal(store.getImage(image.id).annotations, '[]');
+});
+
+test('screenshot annotations can be typed, selected, moved and resized on the canvas', { timeout: 30_000 }, async (t) => {
+  const { page, doc, store } = await fixture(t);
+  const file = new URL('../../samples/03-checkout-visual-audit/images/payment-state-diagram.png', import.meta.url);
+  const image = store.createImage(readOriginalImage(readFileSync(file), 'payment.png'));
+  store.updateDoc(doc.id, { markdown: `![Payment](/api/images/${image.id})` });
+  await page.reload();
+  await page.waitForSelector('.doc-image-canvas');
+  await page.locator('.doc-image').hover();
+  await page.getByRole('button', { name: 'Edit screenshot' }).click();
+  const dialog = page.getByRole('dialog');
+  const box = await dialog.locator('canvas').first().boundingBox();
+  const at = (x, y) => [box.x + box.width * x, box.y + box.height * y];
+  const drag = async (from, to) => {
+    await page.mouse.move(...at(...from));
+    await page.mouse.down();
+    await page.mouse.move(...at(...to), { steps: 5 });
+    await page.mouse.up();
+    await page.waitForTimeout(100);
+  };
+  await page.keyboard.press('r');
+  await drag([0.2, 0.2], [0.4, 0.4]);
+  await drag([0.3, 0.3], [0.4, 0.4]);
+  await drag([0.5, 0.5], [0.6, 0.7]);
+  // Escape gives up a resize, and the rest of that drag does nothing.
+  await page.mouse.move(...at(0.6, 0.7));
+  await page.mouse.down();
+  await page.mouse.move(...at(0.8, 0.8), { steps: 5 });
+  await page.keyboard.press('Escape');
+  await page.mouse.move(...at(0.9, 0.9), { steps: 5 });
+  await page.mouse.up();
+  await page.keyboard.press('t');
+  await page.mouse.click(...at(0.1, 0.8));
+  await page.keyboard.type('Label');
+  await page.keyboard.press('Enter');
+  await dialog.getByRole('button', { name: /^Save/ }).click();
+  await dialog.waitFor({ state: 'detached' });
+
+  const [rect, text] = JSON.parse(store.getImage(image.id).annotations);
+  const near = (actual, expected) => assert.ok(Math.abs(actual - expected) <= 4, `${actual} is not close to ${expected}`);
+  near(rect.x, image.width * 0.3);
+  near(rect.y, image.height * 0.3);
+  near(rect.w, image.width * 0.3);
+  near(rect.h, image.height * 0.4);
+  assert.equal(text.text, 'Label');
+});
+
+test('the screenshot editor loads on demand, and a failed download is reported', { timeout: 30_000 }, async (t) => {
+  const { page, doc, store } = await fixture(t);
+  const file = new URL('../../samples/03-checkout-visual-audit/images/payment-state-diagram.png', import.meta.url);
+  const image = store.createImage(readOriginalImage(readFileSync(file), 'payment.png'));
+  store.updateDoc(doc.id, { markdown: `![Payment](/api/images/${image.id})` });
+  let requested = 0;
+  await page.route('**/assets/ScreenshotEditor-*.js', (route) => { requested += 1; return route.abort(); });
+  await page.reload();
+  await page.waitForSelector('.doc-image-canvas');
+  assert.equal(requested, 0);
+  await page.locator('.doc-image').hover();
+  await page.getByRole('button', { name: 'Edit screenshot' }).click();
+  await page.getByText('load the screenshot editor').waitFor();
+  assert.ok(requested > 0);
+  assert.equal(await page.getByRole('dialog').count(), 0);
+});
+
+test('on a touch screen, a small label can still be moved and edited while it is selected', { timeout: 30_000 }, async (t) => {
+  const { page: desktop, doc, store, base } = await fixture(t);
+  const page = await (await desktop.context().browser().newContext({ hasTouch: true, viewport: { width: 390, height: 760 } })).newPage();
+  const file = new URL('../../samples/03-checkout-visual-audit/images/payment-state-diagram.png', import.meta.url);
+  const image = store.createImage(readOriginalImage(readFileSync(file), 'payment.png'));
+  store.updateDoc(doc.id, { markdown: `![Payment](/api/images/${image.id})` });
+  const label = { id: 'label', type: 'text', x: 400, y: 400, text: 'Hi', fontSize: 60, color: '#ef4444' };
+  await page.request.put(`${base}/api/images/${image.id}/meta`, { data: { annotations: [label], crop: null } });
+  await page.goto(base);
+  await page.waitForSelector('.doc-image-canvas');
+  await page.getByRole('button', { name: 'Edit screenshot' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Screenshot editor' });
+  const box = await dialog.locator('canvas').first().boundingBox();
+  const scale = box.width / image.width;
+  const at = (x, y) => [box.x + x * scale, box.y + y * scale];
+  await page.mouse.click(...at(427, 439));
+  await page.mouse.move(...at(427, 439));
+  await page.mouse.down();
+  await page.mouse.move(...at(527, 539), { steps: 5 });
+  await page.mouse.up();
+  await page.waitForTimeout(600);
+  await page.mouse.dblclick(...at(527, 539));
+  await page.keyboard.type('!');
+  await page.keyboard.press('Enter');
+  await dialog.getByRole('button', { name: /^Save/ }).click();
+  await dialog.waitFor({ state: 'detached' });
+  const [saved] = JSON.parse(store.getImage(image.id).annotations);
+  assert.equal(saved.text, 'Hi!');
+  assert.equal(saved.fontSize, 60);
+  assert.ok(Math.abs(saved.x - 500) <= 8 && Math.abs(saved.y - 500) <= 8, `moved to ${saved.x}, ${saved.y}`);
 });
 
 async function secondTab(page, base) {
@@ -350,4 +483,72 @@ test('screenshot edits reach other tabs, and an open dialog delays document chan
   await page.locator('.save-indicator.is-saved').waitFor();
   assert.match(store.getDoc(doc.id).markdown, /^From the other tab\n\n!\[Payment\]/);
   assert.equal(await banner(page).count() + await banner(other).count(), 0);
+});
+
+test('typed links and tables convert and are saved as Markdown', { timeout: 30_000 }, async (t) => {
+  const { page, editor, doc, store } = await fixture(t);
+  const type = async (markdown) => {
+    await editor.evaluate((element) => element.editor.chain().clearContent().focus().run());
+    for (const [index, line] of markdown.split('\n').entries()) {
+      if (index) await page.keyboard.press('Enter');
+      await page.keyboard.type(line);
+    }
+  };
+  const saved = async (expected) => {
+    try {
+      await page.waitForFunction(async ({ id, expected }) =>
+        (await (await fetch(`/api/docs/${id}`)).json()).markdown.trim() === expected, { id: doc.id, expected }, { timeout: 4_000 });
+    } catch {
+      assert.equal(store.getDoc(doc.id).markdown.trim(), expected);
+    }
+  };
+
+  await type('See [the site](https://example.com) now');
+  await saved('See [the site](https://example.com) now');
+  await type('[**bold** site](example.com/a_(b)) after');
+  await saved('[**bold** site](https://example.com/a_(b)) after');
+  await type('![not a link](https://example.com)');
+  assert.equal(await editor.locator('a').count(), 0);
+  await type('[run](javascript:alert) x');
+  assert.equal(await editor.locator('a[href^="javascript:"]').count(), 0);
+
+  await type('| **Name** | Count |\n| --- | ---: |');
+  await page.keyboard.press('Enter');
+  await page.keyboard.type('Apples');
+  await page.keyboard.press('Tab');
+  await page.keyboard.type('3');
+  assert.deepEqual(await editor.locator('th, td').allInnerTexts(), ['Name', 'Count', 'Apples', '3']);
+  assert.equal(await editor.locator('th strong').count(), 1);
+  await page.locator('.save-indicator.is-saved').waitFor();
+  await page.reload();
+  await editor.locator('table').waitFor();
+  assert.deepEqual(await editor.locator('th, td').allInnerTexts(), ['Name', 'Count', 'Apples', '3']);
+
+  await type('| only | a line |');
+  await page.keyboard.press('Enter');
+  assert.equal(await editor.locator('table').count(), 0);
+});
+
+test('opening a document with screenshots makes no failing requests', { timeout: 20_000 }, async (t) => {
+  const { page, editor, store } = await fixture(t);
+  const bytes = readFileSync(new URL('../../samples/03-checkout-visual-audit/images/payment-state-diagram.png', import.meta.url));
+  const image = store.createImage(readOriginalImage(bytes, 'diagram.png'));
+  const markdown = `Text\n\n![Diagram](/api/images/${image.id})`;
+  const withImage = store.createDoc({ title: 'With screenshot', markdown });
+  const failures = [];
+  page.on('response', (response) => response.status() >= 400 && failures.push(response.url()));
+  await page.reload();
+  await page.getByText('With screenshot').first().click();
+  await editor.locator('.doc-image canvas').waitFor();
+  await page.waitForLoadState('networkidle');
+  assert.deepEqual(failures, []);
+
+  // Copied HTML points at the file, and pasting it back keeps the stored reference.
+  const copied = await editor.evaluate((element) => {
+    const html = element.editor.getHTML();
+    element.editor.commands.setContent(html, { emitUpdate: false });
+    return { html, markdown: element.editor.getMarkdown() };
+  });
+  assert.match(copied.html, new RegExp(`src="/api/images/${image.id}/file"`));
+  assert.equal(copied.markdown, store.getDoc(withImage.id).markdown);
 });

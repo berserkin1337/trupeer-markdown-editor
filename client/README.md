@@ -6,7 +6,7 @@ PDF exports. It needs the API server in `server/`.
 ## Run it
 
 From the repository root, `npm run dev` starts the editor on http://localhost:5173 together with the
-API on port 4000. To run only the editor against an API server that is already running:
+API on port 4000, and installs everything on the first run. To run only the editor against an API server that is already running:
 
 ```bash
 cd client
@@ -27,8 +27,9 @@ npm run preview    # serve the production build on :4173
 
 - **Sidebar** — document list (newest updated first, relative time), _New document_ (`⌘/Ctrl+N`),
   hover delete with confirmation, mobile drawer.
-- **WYSIWYG editor** — TipTap v2 + `tiptap-markdown`. Inline formatting as you type (markdown input
-  rules for headings, lists, quotes, code fences, …) and markdown serialization for persistence.
+- **WYSIWYG editor** — TipTap 3 + `@tiptap/markdown`. Inline formatting as you type: headings, lists,
+  quotes, code fences, `[text](address)` links, and tables (type a `| a | b |` line, then
+  `| --- | --- |` and Enter). Documents are saved as Markdown.
   Toolbar: H1–H3, bullet / numbered / checklist lists, bold, italic, inline code, link popover,
   blockquote, code block, 3×3 table (+ contextual row/column/table controls), image upload.
   In the compact toolbar, Format opens the formatting tools. Image, table, and save status stay visible.
@@ -84,49 +85,80 @@ src/
   styles.css               hand-written design system (no Tailwind / UI kit)
   components/
     Sidebar.tsx            document list, new doc, delete affordance, shortcut hints
-    Editor.tsx             TipTap setup, autosave engine, image upload/paste/drop, title input
+    Editor.tsx             the document page: TipTap setup, title, layout; uses editor/
+    editor/
+      useAutosave.ts       saving, recovery drafts, conflicts, sync with other tabs
+      useImageUploads.ts   image picker, paste and drop
+      useLinkChip.tsx      Open / Copy / Remove chip for links
+      SaveStatus.tsx       save indicator and conflict banner
     Toolbar.tsx            sticky formatting toolbar, link popover, table sub-bar
     DocImage.tsx           image node view: shared-renderer canvas, hover chip, delete, modal host
-    ScreenshotEditor.tsx   full-screen canvas editor + property panel + inline text editor
+    ScreenshotEditor.tsx   full-screen screenshot editor, loaded when first needed; uses screenshot/
+    screenshot/
+      tools.ts             the tools: labels, shortcuts, icons, style controls
+      useAnnotations.ts    annotations, crop, selection, undo; drags and typing as gestures
+      useCanvasView.ts     zoom and pan
+      useDrawing.ts        drawing new shapes and crops
+      useTextEditing.tsx   typing into labels
+      useShortcuts.ts      keyboard shortcuts
+      ScreenshotCanvas.tsx Konva scene: selecting, moving, resizing
+      PropertiesPanel.tsx  style controls, crop details, shortcut list
     ConfirmDialog.tsx      accessible confirm dialog (delete doc / discard edits)
+    VersionHistory.tsx     version list, preview and restore
+    ExportControl.tsx      export button, job status and downloads
+    ImageViewer.tsx        large screenshot preview
+    CodeBlockView.tsx      code block with a copy button
     Toasts.tsx             toast viewport
-  extensions/Image.ts      TipTap image node (markdown `![alt](/api/images/<id>)` round-trip)
+  extensions/
+    markdown.ts            Markdown parsing and serialization fixes, so documents survive a round trip
+    markdownTyping.ts      links and tables that convert while typing
+    Image.ts               TipTap image node (`![alt](/api/images/<id>)`)
+    documentExtensions.ts  the full TipTap extension list, with code and quote behaviour
+    imageUploadPositions.ts  keeps the place of an upload while the user types
+    stickyCode.ts          keeps newly typed text inside toggled inline code
   lib/
     render.ts              SINGLE source of truth for drawing image + crop + annotations
-    geometry.ts            text metrics, hit-testing, move/resize math, style presets, drafts
+    geometry.ts            text metrics, keeping moves inside the image, style presets
     editorState.ts         undo/redo reducer for the screenshot editor
-    id.ts, platform.ts, time.ts, toast.ts
+    docDraft.ts            tab-local recovery copy of unsaved edits
+    tabSync.ts             announces saves to other tabs
+    replaceDocument.ts     swaps in a newer copy without losing the cursor
+    href.ts, id.ts, platform.ts, time.ts, toast.ts, useModalFocus.ts
 ```
 
 ## Markdown round-trip notes
 
-- `getMarkdown()` uses `tiptap-markdown`'s node/mark specs with prosemirror-markdown's stock
-  `MarkdownSerializerState`. tiptap-markdown 0.8's own state relocates emphasis delimiters, which
-  corrupts formatting like ``**digits (`842`) without masking**`` found in the samples; the stock
-  state keeps all three sample documents round-tripping cleanly (the only change is equivalent
-  emphasis placement inside inline code/nested marks).
-- `Markdown.configure({ html: true })` is a safety net: a table cell with several paragraphs (or
-  another structure GFM cannot express) serializes as embedded HTML instead of degrading to a
-  `[table]` placeholder. Regular tables serialize as GFM pipe tables.
-- The custom `image` node always serializes to `![alt](/api/images/<id>)`; anything that is not an
-  `/api/images/...` reference renders as a plain external image.
+Saving and reopening a document must not change it. `@tiptap/markdown` misses that in several cases,
+so `extensions/markdown.ts` replaces the affected hooks:
+
+- Images are inline in Markdown but blocks in the editor, so paragraphs are split around them.
+- Text that looks like a heading, list, rule or table marker is escaped.
+- Code fences grow when the code itself contains backticks, and ordered lists keep their start
+  number and the indentation of nested code.
+- Bare URLs in a saved file stay plain text, as in the PDF. Only explicit links are links.
+
+`test/markdown.test.mjs` covers these cases and round-trips all three samples.
 
 ## Rendering contract
 
-`lib/render.ts` draws image → annotations → crop-scrim in original-image pixel coordinates:
+`lib/render.ts` draws the image and its annotations in original-image pixel coordinates:
 
 1. Crop applies first: `drawScene` translates the context by `-crop.(x|y)` and clips to the
    viewport; annotations stay in original-image px so they are simply offset by the crop origin.
 2. Blur: the region under the blur rect is downscaled step-by-step (box averaging) and redrawn with
    `imageSmoothingEnabled = false` — a pixel mosaic with cell size `2 × intensity` original px.
    Nothing is baked into stored images; `meta` keeps only JSON annotations + crop.
-3. The document view (`renderFittedToCanvas`) and the modal (`drawScene(..., { showFull: true })`)
-   share every primitive (stroke, arrow head, text font/line-height/shadow, fill alpha, mosaic), so
-   output is identical. The modal shows the full original with the crop area bright and everything
-   else dimmed, and draws selection/crop handles + hit-testing in its own overlay canvas.
+3. The document view and PDF export (`renderFittedToCanvas`) and the modal (`ScreenshotCanvas`) all
+   paint annotations with `drawAnnotation`, so strokes, arrow heads, text, fills and mosaics match.
+   In the modal each annotation is a Konva shape that calls it, and Konva handles selecting,
+   dragging and resizing. The modal shows the full original with everything outside the crop dimmed.
+
+To add an annotation type: add it to `types.ts` (and the server's validation), draw it in
+`drawAnnotation`, build it in `buildShapeAnnotation`, and list its tool and style controls in
+`components/screenshot/tools.ts`. TypeScript reports the other places that need a case.
 
 ## Known limits / next steps
 
-- Font is the system UI stack with `Inter` first (no webfont download; keeps the app offline-safe).
+- Inter is bundled with the app, so it works offline. It has no CJK letters; those use system fonts.
 - `deleteImage` is implemented but not surfaced in the UI yet (there is no
   image library screen).

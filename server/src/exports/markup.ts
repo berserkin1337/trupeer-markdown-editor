@@ -2,6 +2,25 @@ import MarkdownIt from 'markdown-it';
 import sanitizeHtml from 'sanitize-html';
 
 const parser = new MarkdownIt({ html: true });
+// Checklist items, as the editor shows them: `- [ ] open` and `- [x] done`.
+parser.core.ruler.before('inline', 'task_items', ({ tokens }) => {
+  let list = '';
+  const lists: string[] = [];
+  tokens.forEach((token, index) => {
+    if (token.type.endsWith('_list_open')) lists.push(list = token.type);
+    if (token.type.endsWith('_list_close')) {
+      lists.pop();
+      list = lists.at(-1) ?? '';
+    }
+    if (token.type !== 'list_item_open' || list !== 'bullet_list_open') return;
+    const text = tokens[index + 2];
+    const marker = text?.type === 'inline' ? /^\[([ xX])\](?:\s+|$)/.exec(text.content) : null;
+    if (!text || !marker) return;
+    text.content = text.content.slice(marker[0].length);
+    token.attrSet('class', marker[1] === ' ' ? 'task' : 'task done');
+  });
+});
+
 const imagePath = /^\/api\/images\/([\w-]+)(?:\/file)?\/?$/;
 
 export function renderExportMarkup(markdown: string) {
@@ -12,6 +31,7 @@ export function renderExportMarkup(markdown: string) {
       a: ['href', 'title'],
       img: ['alt', 'data-image-id'],
       code: ['class'],
+      li: [{ name: 'class', multiple: true, values: ['task', 'done'] }],
       ol: ['start'],
       td: ['colspan', 'rowspan'],
       th: ['colspan', 'rowspan'],

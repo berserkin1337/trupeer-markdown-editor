@@ -8,6 +8,7 @@ import { renderPdf } from './exports/print.js';
 
 const serverDirectory = fileURLToPath(new URL('..', import.meta.url));
 const renderer = await readFile(resolve(serverDirectory, 'dist/print-renderer.js'), 'utf8');
+const fonts = await readFile(resolve(serverDirectory, 'dist/print-fonts.css'), 'utf8');
 const store = openStore(resolve(process.env.FOLIO_DATA_DIR ?? resolve(serverDirectory, 'data')));
 const queue = store.exportQueue;
 let stopped = false;
@@ -46,7 +47,7 @@ try {
         browser = await chromium.launch({ executablePath: process.env.FOLIO_CHROMIUM_PATH });
       }
       if (stopped) continue;
-      const pdf = await renderPdf(browser, snapshot, folder, renderer);
+      const pdf = await renderPdf(browser, snapshot, folder, renderer, fonts);
       if (stopped) continue;
       await writeFile(temporary, pdf, { flag: 'wx', flush: true });
       await rename(temporary, result);

@@ -34,7 +34,15 @@ export const Image = Node.create<ImageOptions>({
 
   addAttributes() {
     return {
-      src: { default: null },
+      src: {
+        default: null,
+        // The stored reference names the image, not its file. HTML (the first paint before the node
+        // view mounts, and anything copied from the editor) needs the address of the file itself.
+        parseHTML: (element) => element.getAttribute('src')?.replace(/^(\/api\/images\/[\w-]+)\/file$/, '$1') ?? null,
+        renderHTML: ({ src }) => ({
+          src: typeof src === 'string' ? src.replace(/^\/api\/images\/[\w-]+$/, '$&/file') : src,
+        }),
+      },
       alt: { default: '' },
       title: { default: null },
     };

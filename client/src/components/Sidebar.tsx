@@ -147,7 +147,6 @@ export default function Sidebar({ docs, activeId, open, creating, onClose, onSel
           <span>Save now</span>
           <kbd>{modShortcut('s')}</kbd>
         </div>
-        <p className="sidebar-foot-note">Stored locally in this browser</p>
       </div>
     </aside>
   );

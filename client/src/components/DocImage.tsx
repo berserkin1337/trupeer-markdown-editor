@@ -6,8 +6,12 @@ import { errorMessage, type ImageMeta, type UpdateImageMetaInput } from '../type
 import type { ImageOptions } from '../extensions/Image';
 import { getViewport, renderFittedToCanvas } from '../lib/render';
 import { onSync } from '../lib/tabSync';
+import { toast } from '../lib/toast';
 import ImageViewer from './ImageViewer';
-import ScreenshotEditor from './ScreenshotEditor';
+
+/** Loaded on demand: the editor and Konva are a large part of the app that reading and writing never need. */
+const loadScreenshotEditor = () => import('./ScreenshotEditor');
+type ScreenshotEditorComponent = Awaited<ReturnType<typeof loadScreenshotEditor>>['default'];
 
 /**
  * Extracts the image id from a canonical reference such as `/api/images/<id>` (a trailing `/file`
@@ -46,7 +50,9 @@ function ApiImage({ imageId, alt, selected, editable, versionEdits, onEdited, on
   const [error, setError] = useState<string | null>(null);
   const [reloadTick, setReloadTick] = useState(0);
   const [viewing, setViewing] = useState(false);
-  const [editing, setEditing] = useState(false);
+  /** The editor while it is open. */
+  const [ScreenshotEditor, setScreenshotEditor] = useState<ScreenshotEditorComponent | null>(null);
+  const editing = ScreenshotEditor !== null;
   /** Counts changes made elsewhere, such as in another tab. */
   const [syncTick, setSyncTick] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement>(null);
@@ -155,8 +161,25 @@ function ApiImage({ imageId, alt, selected, editable, versionEdits, onEdited, on
     if (meta && image) setViewing(true);
   };
 
+  const openEditor = async () => {
+    if (!meta || !image) return;
+    try {
+      const { default: Component } = await loadScreenshotEditor();
+      setScreenshotEditor(() => Component);
+    } catch {
+      toast.error('Couldn’t load the screenshot editor. Check your connection, then reload the page.');
+    }
+  };
+  // Start the download before the click, so the editor opens at once. A failure is reported on opening.
+  const preloadEditor = () => void loadScreenshotEditor().catch(() => {});
+
   return (
-    <NodeViewWrapper className="doc-image" data-selected={selected ? 'true' : 'false'}>
+    <NodeViewWrapper
+      className="doc-image"
+      data-selected={selected ? 'true' : 'false'}
+      onPointerEnter={editable ? preloadEditor : undefined}
+      onFocus={editable ? preloadEditor : undefined}
+    >
       <figure className="doc-image-frame" contentEditable={false}>
         {error ? (
           <div className="doc-image-error" role="alert">
@@ -199,7 +222,7 @@ function ApiImage({ imageId, alt, selected, editable, versionEdits, onEdited, on
             aria-label="Edit screenshot"
             onClick={(event) => {
               event.stopPropagation();
-              if (meta && image) setEditing(true);
+              void openEditor();
             }}
           >
             <Pencil size={15} />
@@ -227,7 +250,7 @@ function ApiImage({ imageId, alt, selected, editable, versionEdits, onEdited, on
           onClose={() => setViewing(false)}
           onEdit={() => {
             setViewing(false);
-            setEditing(true);
+            void openEditor();
           }}
           onDelete={() => {
             setViewing(false);
@@ -236,13 +259,13 @@ function ApiImage({ imageId, alt, selected, editable, versionEdits, onEdited, on
         />
       )}
 
-      {editing && meta && (
+      {ScreenshotEditor && meta && (
         <ScreenshotEditor
           meta={meta}
-          onClose={() => setEditing(false)}
+          onClose={() => setScreenshotEditor(null)}
           onSaved={(updated) => {
             setMeta(updated);
-            setEditing(false);
+            setScreenshotEditor(null);
             onEdited?.();
           }}
         />

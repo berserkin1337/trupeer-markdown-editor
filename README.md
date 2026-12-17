@@ -4,15 +4,15 @@ Folio is a standalone Markdown editor with in-document screenshot editing and ba
 
 ## Start the app
 
-Use Node.js 22.12 or later. From the repository root, run `npm run setup` once to install the locked dependencies and Chromium. Start the app with this command.
+You need Node.js 22.12 or later. From the repository root, run:
 
 ```sh
-npm run dev
+npm start
 ```
 
-Open [Folio in the browser](http://localhost:5173). The API runs on port 4000 and imports the three supplied samples on first launch. `npm run build` followed by `npm start` serves the built editor and API together on port 4000.
+Then open [http://localhost:4000](http://localhost:4000). The first run installs the dependencies and Chromium, which can take a few minutes. It also imports the three supplied samples. Set `PORT` to use a different port.
 
-Set `FOLIO_CLIENT_PORT` or `PORT` to use a different editor or API port.
+To work on the code, use `npm run dev` instead. It reloads on changes and serves the editor at [http://localhost:5173](http://localhost:5173) with the API on port 4000. Set `FOLIO_CLIENT_PORT` or `PORT` to change them.
 
 ## Architecture and tradeoffs
 
@@ -23,7 +23,7 @@ Set `FOLIO_CLIENT_PORT` or `PORT` to use a different editor or API port.
 - **PDF export.** The API saves the current document and screenshot edits as a snapshot and queues the job in SQLite. Two separate Chromium workers render jobs by default. A claim lease lets another worker recover interrupted jobs, and the current lease holder publishes the result. The editor stays usable while the queue runs.
 - **Rendering.** Chromium prints Markdown as selectable text and uses the same canvas renderer as the editor for screenshots. Print layout keeps each image together and scales tall screenshots to fit. Fixed page settings and fonts within the same worker environment make repeat exports consistent.
 
-Run `npm test --prefix server` for the API and queue regression tests and `npm run test:reload` for the Chromium draft recovery checks. Browser verification also covered screenshot edits after server restart and a burst of ten exports recovered across a restart. See the [server README](server/README.md) for worker and storage settings.
+Run `npm test` for everything: Markdown round trips, the API and export queue, and browser checks for typing, draft recovery, version history, and tab sync. The [API reference](API.md) lists every endpoint. See the [server README](server/README.md) for worker and storage settings.
 
 ## Current limits
 

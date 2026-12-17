@@ -24,6 +24,7 @@ import {
   Unlink,
 } from 'lucide-react';
 import { modShortcut } from '../lib/platform';
+import { normalizeHref } from '../lib/href';
 
 type Props = {
   editor: Editor | null;
@@ -113,8 +114,7 @@ export default function Toolbar({ editor, uploading, onPickImages, onOpenSidebar
       setLinkOpen(false);
       return;
     }
-    const href = /^(https?:\/\/|mailto:|tel:|\/)/i.test(raw) ? raw : `https://${raw}`;
-    editor.chain().focus().extendMarkRange('link').setLink({ href }).run();
+    editor.chain().focus().extendMarkRange('link').setLink({ href: normalizeHref(raw) }).run();
     setLinkOpen(false);
   };
 

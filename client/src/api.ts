@@ -1,7 +1,7 @@
 /**
  * The single entry point for all backend calls.
  *
- * Every function below mirrors one endpoint of the PLAN.md HTTP API (same names, params and return
+ * Every function below mirrors one endpoint of the API.md HTTP API (same names, params and return
  * types). Requests go through httpApi.ts; this module also tells other tabs about changes.
  */
 import { httpApi } from './httpApi';

@@ -9,7 +9,7 @@
   "scripts": {
     "dev": "npm run build:print && tsx watch src/index.ts",
     "build": "tsc && npm run build:print",
-    "build:print": "esbuild ../client/src/lib/render.ts --bundle --format=iife --global-name=FolioImageRenderer --outfile=dist/print-renderer.js",
+    "build:print": "esbuild ../client/src/lib/render.ts --bundle --format=iife --global-name=FolioImageRenderer --outfile=dist/print-renderer.js && esbuild ../client/src/fonts.css --bundle --loader:.woff2=dataurl --outfile=dist/print-fonts.css",
     "install:chromium": "playwright install chromium",
     "typecheck": "tsc --noEmit",
     "test": "npm run build && node --test",

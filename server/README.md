@@ -1,26 +1,26 @@
 # Folio API
 
-The Hono server implements the [document and image API](../PLAN.md#http-api-exact-paths--shapes-json-unless-noted). It stores Markdown and image metadata in SQLite and keeps the original bytes of each image on disk.
+The Hono server implements the [HTTP API](../API.md). It stores Markdown and image metadata in SQLite and keeps the original bytes of each image on disk.
 
 ## Run from the repository root
 
 Use Node.js 22.12 or later for the full app. Node.js 24 is the version tested here.
 
 ```sh
-npm run setup
 npm run dev
 ```
 
-The editor opens at `http://localhost:5173`. Vite forwards API requests to the server on port `4000`. Setup also installs Chromium for PDF export. The server imports the three sample documents and their screenshots on first launch.
+The first run installs the dependencies and Chromium. The editor opens at `http://localhost:5173`, and Vite forwards API requests to the server on port `4000`. The server imports the three sample documents and their screenshots on first launch.
 
 ## Serve the built client and API together
 
 ```sh
-npm run build
 npm start
 ```
 
 Open `http://localhost:4000`. To run the server alone, use `npm run dev --prefix server`. Run `npm test --prefix server` to check seeding, persistence, request validation, concurrent writes, and export recovery.
+
+The browser checks (`npm run test:reload` in the project root) use Chromium. To run them in Firefox or in WebKit, Safari's engine, install the browser once with `npx playwright install firefox webkit` in `server`, then set `FOLIO_TEST_BROWSER=firefox` or `FOLIO_TEST_BROWSER=webkit`.
 
 ## PDF exports
 

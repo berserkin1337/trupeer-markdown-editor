@@ -1,4 +1,4 @@
-/** HTTP implementation of the API contract (PLAN.md "HTTP API"). */
+/** HTTP implementation of the API contract (API.md "HTTP API"). */
 import type { Api } from './api';
 import {
   ApiError,
