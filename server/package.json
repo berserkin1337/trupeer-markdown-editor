@@ -1,0 +1,38 @@
+{
+  "name": "trupeer-markdown-editor-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "dev": "npm run build:print && tsx watch src/index.ts",
+    "build": "tsc && npm run build:print",
+    "build:print": "esbuild ../client/src/lib/render.ts --bundle --format=iife --global-name=FolioImageRenderer --outfile=dist/print-renderer.js",
+    "install:chromium": "playwright install chromium",
+    "typecheck": "tsc --noEmit",
+    "test": "npm run build && node --test",
+    "test:reload": "node --test checks/reload.e2e.mjs",
+    "start": "node dist/index.js",
+    "worker": "node dist/worker.js"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.0",
+    "better-sqlite3": "^12.5.0",
+    "hono": "^4.10.0",
+    "image-size": "^2.0.2",
+    "markdown-it": "^14.1.0",
+    "playwright": "1.61.1",
+    "sanitize-html": "2.17.0"
+  },
+  "devDependencies": {
+    "@types/better-sqlite3": "^7.6.13",
+    "@types/markdown-it": "^14.1.2",
+    "@types/node": "^22.18.0",
+    "@types/sanitize-html": "2.16.0",
+    "esbuild": "0.28.2",
+    "tsx": "^4.21.0",
+    "typescript": "~5.9.3"
+  }
+}

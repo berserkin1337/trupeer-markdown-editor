@@ -41,22 +41,20 @@ type StoredImage = {
   createdAt: string;
 };
 
-let docs: Doc[] = [];
-let images = new Map<string, StoredImage>();
-const seedUrls = new Map<string, string>();
+const seed = buildSeedData();
+const seedUrls = new Map(seed.images.map(({ id, url }) => [id, url]));
 const objectUrls = new Map<string, string>();
-let hydrated = false;
 
 function nowIso(): string {
   return new Date().toISOString();
 }
 
-function readStored<T>(key: string): T | null {
+function readStored<T>(key: string, fallback: T): T {
   try {
     const raw = localStorage.getItem(key);
-    return raw ? (JSON.parse(raw) as T) : null;
+    return raw ? (JSON.parse(raw) as T) : fallback;
   } catch {
-    return null;
+    return fallback;
   }
 }
 
@@ -68,68 +66,59 @@ function writeStored(key: string, value: unknown): void {
   }
 }
 
-function writeImages(next: StoredImage[]): void {
-  writeStored(IMAGES_KEY, next);
-}
-
-async function init(): Promise<void> {
-  try {
-    const seed = buildSeedData();
-    for (const image of seed.images) seedUrls.set(image.id, image.url);
-
-    const storedDocs = readStored<Doc[]>(DOCS_KEY);
-    if (Array.isArray(storedDocs)) {
-      docs = storedDocs;
-    } else {
-      docs = seed.docs;
-      writeStored(DOCS_KEY, docs);
+function createCollection<T extends { id: string }>(key: string, defaults: T[]) {
+  const stored = readStored<T[] | null>(key, null);
+  const initial = Array.isArray(stored) ? stored : defaults;
+  if (!Array.isArray(stored)) {
+    try {
+      writeStored(key, initial);
+    } catch {
+      // First-run samples are readable even when browser storage is blocked.
     }
-
-    const storedImages = readStored<StoredImage[]>(IMAGES_KEY);
-    if (Array.isArray(storedImages)) {
-      images = new Map(storedImages.map((image) => [image.id, image]));
-    } else {
-      const seeded: StoredImage[] = seed.images.map(({ url: _url, ...image }) => ({ ...image, kind: 'seed' }));
-      images = new Map(seeded.map((image) => [image.id, image]));
-      writeImages(seeded);
-    }
-
-    hydrated = true;
-
-    // Recreate object URLs for uploaded images from IndexedDB (best effort).
-    await Promise.all(
-      [...images.values()]
-        .filter((image) => image.kind === 'upload')
-        .map(async (image) => {
-          const blob = await getBlob(image.id);
-          if (blob) objectUrls.set(image.id, URL.createObjectURL(blob));
-        }),
-    );
-  } catch {
-    // Never leave the app unusable: fall back to fresh seed data in memory.
-    const seed = buildSeedData();
-    for (const image of seed.images) seedUrls.set(image.id, image.url);
-    if (!Array.isArray(docs) || docs.length === 0) docs = seed.docs;
-    hydrated = true;
   }
+  const base = new Map(initial.map((row) => [row.id, row]));
+  const prefix = `${key}.`;
+  // Keep the original array readable for existing installs. Each mutation writes one record,
+  // so tabs working on different records cannot overwrite each other's changes.
+  const get = (id: string) => readStored<T | null>(prefix + id, base.get(id) ?? null);
+  return {
+    get,
+    list(): T[] {
+      const ids = new Set(base.keys());
+      try {
+        for (const key of Object.keys(localStorage)) {
+          if (key.startsWith(prefix)) ids.add(key.slice(prefix.length));
+        }
+      } catch {
+        // Fall back to the initial rows if browser storage is blocked.
+      }
+      return Array.from(ids, get).filter((row): row is T => row !== null);
+    },
+    set(id: string, row: T | null): void {
+      // A null entry masks a deleted record in the original array.
+      writeStored(prefix + id, row);
+    },
+  };
 }
 
-const ready: Promise<void> = init();
+const docs = createCollection<Doc>(DOCS_KEY, seed.docs);
+const images = createCollection<StoredImage>(IMAGES_KEY, seed.images.map(({ url: _url, ...image }) => ({ ...image, kind: 'seed' })));
 
-async function ensureReady(): Promise<void> {
-  await ready;
-  if (!hydrated) throw new ApiError(500, 'Local mock storage failed to initialise.');
-}
-
-function resolveUrl(image: StoredImage): string {
+async function resolveUrl(image: StoredImage): Promise<string> {
   if (image.kind === 'seed') return seedUrls.get(image.id) ?? '';
-  return objectUrls.get(image.id) ?? '';
+  const cached = objectUrls.get(image.id);
+  if (cached) return cached;
+  const blob = await getBlob(image.id);
+  if (!blob || !images.get(image.id)) throw new ApiError(404, 'The original screenshot is no longer available.');
+  const url = objectUrls.get(image.id) ?? URL.createObjectURL(blob);
+  objectUrls.set(image.id, url);
+  return url;
 }
 
-function toMeta(image: StoredImage): ImageMeta {
+function toMeta(image: StoredImage, url: string): ImageMeta {
   return {
     id: image.id,
-    url: resolveUrl(image),
+    url,
     filename: image.filename,
     mime: image.mime,
     width: image.width,
@@ -188,14 +177,12 @@ function assertCrop(crop: unknown): asserts crop is Crop {
 
 export const mockApi: Api = {
   async listDocs(): Promise<DocSummary[]> {
-    await ensureReady();
-    return [...docs]
+    return docs.list()
       .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
       .map(({ id, title, updatedAt }) => ({ id, title, updatedAt }));
   },
 
   async createDoc(input: CreateDocInput = {}): Promise<Doc> {
-    await ensureReady();
     const timestamp = nowIso();
     const doc: Doc = {
       id: newDocId(),
@@ -204,47 +191,36 @@ export const mockApi: Api = {
       createdAt: timestamp,
       updatedAt: timestamp,
     };
-    const next = [doc, ...docs];
-    writeStored(DOCS_KEY, next);
-    docs = next;
+    docs.set(doc.id, doc);
     return { ...doc };
   },
 
   async getDoc(id: string): Promise<Doc> {
-    await ensureReady();
-    const doc = docs.find((candidate) => candidate.id === id);
+    const doc = docs.get(id);
     if (!doc) throw new ApiError(404, 'Document not found.');
     return { ...doc };
   },
 
   async updateDoc(id: string, input: UpdateDocInput): Promise<Doc> {
-    await ensureReady();
-    const index = docs.findIndex((candidate) => candidate.id === id);
-    if (index === -1) throw new ApiError(404, 'Document not found.');
+    const current = docs.get(id);
+    if (!current) throw new ApiError(404, 'Document not found.');
     if (typeof input.markdown !== 'string') throw new ApiError(400, 'A markdown body is required.');
-    const current = docs[index]!;
     const updated: Doc = {
       ...current,
       title: input.title ?? current.title,
       markdown: input.markdown,
       updatedAt: nowIso(),
     };
-    const next = docs.map((doc, i) => (i === index ? updated : doc));
-    writeStored(DOCS_KEY, next);
-    docs = next;
+    docs.set(id, updated);
     return { ...updated };
   },
 
   async deleteDoc(id: string): Promise<void> {
-    await ensureReady();
-    if (!docs.some((doc) => doc.id === id)) throw new ApiError(404, 'Document not found.');
-    const next = docs.filter((doc) => doc.id !== id);
-    writeStored(DOCS_KEY, next);
-    docs = next;
+    if (!docs.get(id)) throw new ApiError(404, 'Document not found.');
+    docs.set(id, null);
   },
 
   async uploadImage(file: File): Promise<ImageUpload> {
-    await ensureReady();
     const mime = normalizeMime(file);
     const { width, height } = await readImageSize(file);
     const id = newImageId();
@@ -260,17 +236,16 @@ export const mockApi: Api = {
       crop: null,
       createdAt: nowIso(),
     };
-    const url = URL.createObjectURL(file);
     await putBlob(id, file);
-    const next = [...images.values(), row];
+    let url: string | undefined;
     try {
-      writeImages(next);
+      url = URL.createObjectURL(file);
+      images.set(id, row);
     } catch (error) {
-      URL.revokeObjectURL(url);
-      void deleteBlob(id);
+      if (url) URL.revokeObjectURL(url);
+      await deleteBlob(id).catch(() => {});
       throw error;
     }
-    images.set(id, row);
     objectUrls.set(id, url);
     return { id, url, width, height, filename, mime };
   },
@@ -280,41 +255,36 @@ export const mockApi: Api = {
   },
 
   async getImageMeta(id: string): Promise<ImageMeta> {
-    await ensureReady();
     const image = images.get(id);
     if (!image) throw new ApiError(404, 'Image not found.');
-    return toMeta(image);
+    return toMeta(image, await resolveUrl(image));
   },
 
   async updateImageMeta(id: string, input: UpdateImageMetaInput): Promise<ImageMeta> {
-    await ensureReady();
     const image = images.get(id);
     if (!image) throw new ApiError(404, 'Image not found.');
     if (!Array.isArray(input.annotations)) throw new ApiError(400, 'Annotations must be an array.');
     assertCrop(input.crop);
+    const url = await resolveUrl(image);
+    if (!images.get(id)) throw new ApiError(404, 'Image not found.');
     const updated: StoredImage = {
       ...image,
       annotations: structuredClone(input.annotations),
       crop: input.crop ? { x: input.crop.x, y: input.crop.y, w: input.crop.w, h: input.crop.h } : null,
     };
-    const next = [...images.values()].map((candidate) => (candidate.id === id ? updated : candidate));
-    writeImages(next);
     images.set(id, updated);
-    return toMeta(updated);
+    return toMeta(updated, url);
   },
 
   async deleteImage(id: string): Promise<void> {
-    await ensureReady();
     const image = images.get(id);
     if (!image) throw new ApiError(404, 'Image not found.');
-    const next = [...images.values()].filter((candidate) => candidate.id !== id);
-    writeImages(next);
-    images.delete(id);
+    images.set(id, null);
     const url = objectUrls.get(id);
     if (url) {
       URL.revokeObjectURL(url);
       objectUrls.delete(id);
     }
-    if (image.kind === 'upload') await deleteBlob(id);
+    if (image.kind === 'upload') await deleteBlob(id).catch(() => {});
   },
 };

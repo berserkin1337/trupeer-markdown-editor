@@ -3,9 +3,10 @@
   "private": true,
   "version": "0.1.0",
   "scripts": {
-    "setup": "npm install && npm install --prefix server && npm install --prefix client",
-    "dev": "concurrently -n server,client -c blue,green \"npm run dev --prefix server\" \"npm run dev --prefix client\"",
-    "build": "npm run build --prefix client && npm run build --prefix server",
+    "setup": "npm ci && npm ci --prefix server && npm ci --prefix client && npm run install:chromium --prefix server",
+    "dev": "concurrently --kill-others -n server,client -c blue,green \"npm run dev --prefix server\" \"npm run dev --prefix client -- --mode server\"",
+    "build": "npm run build --prefix client -- --mode server && npm run build --prefix server",
+    "test:reload": "npm run build && npm run test:reload --prefix server",
     "start": "npm run start --prefix server"
   },
   "devDependencies": {

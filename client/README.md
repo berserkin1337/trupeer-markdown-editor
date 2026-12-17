@@ -1,8 +1,7 @@
 # Folio — Markdown & Screenshot Editor (client)
 
-Phase 1 frontend for the Markdown & Screenshot Editor described in [`../PLAN.md`](../PLAN.md):
-a single-surface WYSIWYG Markdown editor plus a canvas screenshot editor (annotate, blur/redact,
-crop, undo/redo), running against a fully typed **in-browser mock** of the HTTP API.
+Folio includes a single-surface WYSIWYG Markdown editor, a canvas screenshot editor, and background
+PDF exports when connected to the server. A typed in-browser mock supports standalone frontend development.
 
 ## Run it
 
@@ -20,7 +19,7 @@ npm run build      # tsc --noEmit && vite build → client/dist
 npm run preview    # serve the production build on :4173
 ```
 
-When the real server (`server/`, port 4000) exists, start the client with one flag:
+The root `npm run dev` command starts both the editor and the real API. To connect a separately running server on port 4000 from `client/`, use the real API flag.
 
 ```bash
 USE_REAL_API=1 npm run dev
@@ -38,26 +37,34 @@ because nothing calls `/api` over the network.
   rules for headings, lists, quotes, code fences, …) and markdown serialization for persistence.
   Toolbar: H1–H3, bullet / numbered / checklist lists, bold, italic, inline code, link popover,
   blockquote, code block, 3×3 table (+ contextual row/column/table controls), image upload.
+  In the compact toolbar, Format opens the formatting tools. Image, table, and save status stay visible.
   Placeholder text is shown while a document is empty.
 - **Images** — custom block node rendered by `components/DocImage.tsx`: shows the original image
   with the live annotation/crop overlay, opens the screenshot editor on click, can be removed on
   hover. Insert via toolbar picker, clipboard paste, or drag-and-drop; all three upload through the
-  API and insert at the cursor / drop point.
+  API and insert at the original cursor or drop point, tracked through edits during the upload.
 - **Screenshot editor** (full-screen modal, `components/ScreenshotEditor.tsx`) — tools: select,
   rect, ellipse, arrow, text, blur/redact, crop. Draw by dragging; select / move / resize with
   handles (8 handles for rect, ellipse, blur and text; 2 endpoints for arrows); double-click (or
   Enter) a text annotation to edit it inline (`Enter` commits, `Shift+Enter` newline, `Esc`
   cancels); `Delete` removes the selection; `Esc` deselects / steps back / asks before discarding.
   Crop draws a single replaceable viewport; _Reset crop_ restores the full image. Contextual
-  properties panel with color, fill, stroke width, font size and blur strength. Undo/redo snapshot
+  properties panel with color, fill, stroke width, font size and blur strength. On narrow screens,
+  open it with _Properties_, or tap _Delete annotation_ when an annotation is selected. Zoom with
+  + or −, drag with the hand tool to pan, and use _Fit_ to see the full screenshot. Mouse and trackpad
+  scrolling and arrow keys on the focused canvas can also pan the zoomed view. Undo/redo snapshot
   stack (`⌘/Ctrl+Z`, `⌘/Ctrl+Shift+Z`, toolbar buttons) pushed only on committed operations.
   Save (`⌘/Ctrl+S` or button) → `api.updateImageMeta`; Cancel discards (with confirmation when
-  dirty).
+  dirty). Tab stays inside the active dialog, and closing it returns focus to the opener when available.
 - **Autosave** — 600 ms debounce on title + markdown with a `Saving… / Saved / Couldn't save`
-  indicator, serialized saves, forced save on `⌘/Ctrl+S`, and flush on document switch, unmount,
-  tab hide and reload (so a reload inside the debounce window never loses work).
+  indicator, serialized saves, forced save on `⌘/Ctrl+S`, and flush when the page hides. Switching
+  documents waits for pending uploads and a successful save. A failed save leaves the editor open
+  with its edits and a retry control. A tab-local recovery copy preserves pending edits across a
+  reload. If the server has a newer copy, the editor asks which version to keep.
+- **PDF exports** — with the real API enabled, **Export PDF** saves pending edits and queues a
+  snapshot for a background worker. Open **PDF exports** to track jobs, retry failures, and download PDFs.
 - **Polish** — loading skeletons, empty states, error toasts, confirmation dialogs, focus rings,
-  reduced-motion support, responsive layout (sidebar drawer < 900px).
+  reduced-motion support, responsive layout (keyboard-accessible sidebar drawer at 900px and below).
 
 ### Keyboard shortcuts
 
@@ -106,16 +113,18 @@ uploadImage, getImageFileUrl, getImageMeta, updateImageMeta, deleteImage` (plus 
 `errorMessage`). `const USE_MOCK = !__USE_REAL_API__` picks `mockApi` or `httpApi`; no other file
 knows which is active.
 
-- **Documents** live in `localStorage` (`trupeer.mock.v1.docs`). First run seeds three realistic
+- **Documents** live in `localStorage`. First run seeds three realistic
   documents (Webhook Delivery Runbook, SSO Onboarding Guide, Checkout Visual Audit) with image
   references rewritten to the canonical `/api/images/<id>` form. The billing screenshot ships with
   three blur redactions + a text note so annotations are visible immediately.
-- **Image metadata** (`trupeer.mock.v1.images`) holds filename, dimensions, annotations and crop
-  for every seed/uploaded image, so annotation + crop edits survive reloads.
+- **Image metadata** holds filename, dimensions, annotations and crop for every seed or uploaded
+  image. Documents and image metadata are written under per-record keys to preserve changes to
+  different records across tabs. The original `trupeer.mock.v1.docs` and `trupeer.mock.v1.images`
+  arrays supply existing records until each one is changed or deleted.
 - **Image bytes**: seed screenshots are Vite-bundled asset URLs; uploaded files go to IndexedDB
-  (`trupeer-mock` / `image-blobs`) and are exposed as object URLs (re-created on boot), keeping
-  large uploads out of the ~5 MB localStorage quota.
-- The mock simulates latency with promises, validates payloads, returns `ApiError(status, message)`
+  (`trupeer-mock` / `image-blobs`). An upload reports success once its bytes and metadata are stored.
+  Object URLs are recreated when a document opens an uploaded image.
+- The mock validates payloads, returns `ApiError(status, message)`
   like the HTTP API (404 unknown ids, 400 malformed image/crop, 507 storage full), and sanitizes
   uploaded mime types to PNG/JPEG/WebP/GIF.
 
@@ -148,12 +157,7 @@ knows which is active.
 
 ## Known limits / next steps
 
-- **PDF export is not built** — explicitly out of scope for Phase 1 (per PLAN.md); the toolbar has
-  no export button yet.
-- The backend in `server/` is not part of this change; `httpApi.ts` is ready for it.
 - Font is the system UI stack with `Inter` first (no webfont download; keeps the app offline-safe).
-- Uploaded image blobs live in IndexedDB in the mock only; the real server will store them on disk.
-- Tab focus is not trapped inside the screenshot modal (Escape, shortcuts and dialog focus work;
-  the editor is pointer-driven).
+- Uploaded image blobs live in IndexedDB in the mock. The real server stores them on disk.
 - `deleteImage` is implemented in both API layers but not surfaced in the UI yet (there is no
   image library screen).

@@ -11,6 +11,7 @@ import {
   type DocSummary,
   type ImageMeta,
   type ImageUpload,
+  type PdfExport,
   type UpdateDocInput,
   type UpdateImageMetaInput,
 } from './types';
@@ -35,6 +36,12 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   if (response.status === 204) return undefined as T;
   return (await response.json()) as T;
 }
+
+export const pdfApi = {
+  list: () => request<PdfExport[]>('/api/exports'),
+  start: (id: string) => request<PdfExport>(`/api/docs/${encodeURIComponent(id)}/exports`, { method: 'POST' }),
+  retry: (id: string) => request<PdfExport>(`/api/exports/${encodeURIComponent(id)}/retry`, { method: 'POST' }),
+};
 
 function jsonInit(method: string, body: unknown): RequestInit {
   return {

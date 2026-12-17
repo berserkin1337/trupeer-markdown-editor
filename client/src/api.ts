@@ -5,7 +5,7 @@
  * types). Phase 1 runs against the in-browser mock; swapping in the real server is a one-line
  * switch: set USE_MOCK to false (or start Vite with USE_REAL_API=1). No other file changes.
  */
-import { httpApi } from './httpApi';
+import { httpApi, pdfApi } from './httpApi';
 import { mockApi } from './mockApi';
 import type {
   CreateDocInput,
@@ -34,6 +34,8 @@ export interface Api {
 const USE_MOCK = !__USE_REAL_API__;
 
 const impl: Api = USE_MOCK ? mockApi : httpApi;
+
+export const pdfExports = USE_MOCK ? undefined : pdfApi;
 
 export function listDocs(): Promise<DocSummary[]> {
   return impl.listDocs();

@@ -7,6 +7,7 @@ import Editor, { type EditorHandle } from './components/Editor';
 import ConfirmDialog from './components/ConfirmDialog';
 import Toasts from './components/Toasts';
 import { toast } from './lib/toast';
+import { clearDocDraft } from './lib/docDraft';
 
 const LAST_DOC_KEY = 'trupeer.lastDocId';
 
@@ -109,8 +110,9 @@ export default function App() {
   async function openDoc(id: string): Promise<void> {
     const seq = loadSeqRef.current + 1;
     loadSeqRef.current = seq;
-    setActiveId(id);
     setSidebarOpen(false);
+    if ((await editorRef.current?.flush()) === false || loadSeqRef.current !== seq) return;
+    setActiveId(id);
     setDoc(null);
     setDocLoading(true);
     setLoadError(null);
@@ -142,6 +144,7 @@ export default function App() {
 
   const handleSelect = (id: string) => {
     if (id === activeIdRef.current && doc) {
+      loadSeqRef.current += 1;
       setSidebarOpen(false);
       return;
     }
@@ -165,14 +168,16 @@ export default function App() {
 
   async function handleCreate(): Promise<void> {
     if (creatingRef.current) return;
+    const seq = loadSeqRef.current;
     creatingRef.current = true;
     setCreating(true);
+    setSidebarOpen(false);
     try {
-      // Flush the current document first so its "updated" timestamp stays older than the new doc.
-      await editorRef.current?.flush();
+      if ((await editorRef.current?.flush()) === false || loadSeqRef.current !== seq) return;
       const created = await api.createDoc({ title: 'Untitled document', markdown: '' });
-      loadSeqRef.current += 1;
       setDocs((current) => sortSummaries([toSummary(created), ...(current ?? [])]));
+      if (loadSeqRef.current !== seq || (await editorRef.current?.flush()) === false || loadSeqRef.current !== seq) return;
+      loadSeqRef.current += 1;
       setActiveId(created.id);
       setDoc(created);
       setDocLoading(false);
@@ -198,6 +203,7 @@ export default function App() {
     if (isActive) editorRef.current?.discard();
     try {
       await api.deleteDoc(target.id);
+      clearDocDraft(target.id);
       const remaining = (docsRef.current ?? []).filter((item) => item.id !== target.id);
       setDocs(remaining);
       toast.success(`Deleted “${displayTitle(target)}”`);
@@ -309,6 +315,7 @@ export default function App() {
         focusTitleTick={titleFocusTick}
         onPersisted={handlePersisted}
         onOpenSidebar={() => setSidebarOpen(true)}
+        sidebarOpen={sidebarOpen}
       />
     );
   }

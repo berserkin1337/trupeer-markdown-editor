@@ -120,6 +120,11 @@ kbd {
   }
 }
 
+@keyframes drawer-in {
+  from { transform: translateX(-100%); }
+  to { transform: translateX(0); }
+}
+
 @keyframes toast-in {
   from {
     opacity: 0;
@@ -623,6 +628,7 @@ kbd {
   top: 0;
   z-index: 20;
   flex: 0 0 auto;
+  container-type: inline-size;
   background: rgba(255, 255, 255, 0.92);
   backdrop-filter: saturate(1.4) blur(10px);
   -webkit-backdrop-filter: saturate(1.4) blur(10px);
@@ -630,17 +636,18 @@ kbd {
 }
 
 .toolbar {
+  position: relative;
   display: flex;
   align-items: center;
   gap: 4px;
   min-height: var(--topbar-height);
   padding: 8px 16px;
-  overflow-x: auto;
-  scrollbar-width: none;
 }
 
-.toolbar::-webkit-scrollbar {
-  display: none;
+.tb-formatting {
+  display: flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .tb-menu-btn {
@@ -701,6 +708,10 @@ kbd {
   cursor: default;
 }
 
+.tb-formatting-toggle {
+  display: none;
+}
+
 .tb-divider {
   width: 1px;
   height: 20px;
@@ -711,14 +722,103 @@ kbd {
 
 .toolbar-right {
   margin-left: auto;
+  min-width: 0;
   padding-left: 12px;
   display: flex;
   align-items: center;
-  flex: 0 0 auto;
+}
+
+.pdf-export-actions {
+  display: flex;
+  align-items: center;
+}
+
+.pdf-export-actions > button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  width: auto;
+  padding: 0 7px;
+  white-space: nowrap;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.pdf-history summary {
+  cursor: pointer;
+  list-style: none;
+}
+
+.pdf-history summary::-webkit-details-marker {
+  display: none;
+}
+
+.pdf-history[open] summary {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.pdf-history-panel {
+  position: absolute;
+  top: calc(100% + 2px);
+  right: 12px;
+  z-index: 35;
+  width: min(330px, calc(100% - 24px));
+  max-height: min(420px, 65vh);
+  overflow-y: auto;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: #fff;
+  box-shadow: var(--shadow-lg);
+}
+
+.pdf-history-panel h2 {
+  margin: 0 0 4px;
+  font-size: 14px;
+}
+
+.pdf-history-panel p,
+.pdf-history-panel li span {
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.pdf-history-panel ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.pdf-history-panel li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 0;
+}
+
+.pdf-history-panel li + li {
+  border-top: 1px solid var(--border);
+}
+
+.pdf-history-panel li div {
+  min-width: 0;
+}
+
+.pdf-history-panel li strong,
+.pdf-history-panel li span {
+  display: block;
+  overflow-wrap: anywhere;
+}
+
+.pdf-history-panel li strong {
+  font-size: 13px;
 }
 
 .save-slot {
   display: inline-flex;
+  min-width: 0;
   align-items: center;
 }
 
@@ -733,7 +833,8 @@ kbd {
   font-size: 12px;
   font-weight: 500;
   color: var(--text-muted);
-  white-space: nowrap;
+  white-space: normal;
+  text-align: left;
   transition: color 0.14s var(--ease), background 0.14s var(--ease);
 }
 
@@ -750,6 +851,25 @@ kbd {
   background: #fde5e5;
 }
 
+.draft-recovery {
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: var(--accent-soft);
+  font-size: 13px;
+}
+
+.draft-recovery p {
+  margin: 0 0 8px;
+}
+
+.draft-recovery > div {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 7px;
+}
+
 .tb-link-wrap {
   position: relative;
   display: inline-flex;
@@ -764,7 +884,7 @@ kbd {
 .tb-link-popover {
   position: fixed;
   z-index: 41;
-  width: 300px;
+  width: min(300px, calc(100vw - 24px));
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -1817,10 +1937,17 @@ kbd {
 
 .editor-filename {
   max-width: 220px;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   font-weight: 500;
   color: var(--text-secondary);
+}
+
+.editor-dimensions,
+.editor-heading-text .dot-sep,
+.dirty-flag {
+  flex: 0 0 auto;
 }
 
 .dirty-flag {
@@ -1879,6 +2006,8 @@ kbd {
   padding: 12px 8px;
   border-right: 1px solid var(--border);
   background: #fbfbfc;
+  overflow-y: auto;
+  scrollbar-width: thin;
 }
 
 .rail-btn {
@@ -1939,11 +2068,20 @@ kbd {
   position: relative;
   flex: 0 0 auto;
   border-radius: 6px;
+  overflow: clip;
   touch-action: none;
   user-select: none;
   -webkit-user-select: none;
   box-shadow: 0 1px 2px rgba(15, 23, 42, 0.12), 0 18px 44px -18px rgba(15, 23, 42, 0.45),
     0 0 0 1px rgba(15, 23, 42, 0.08);
+}
+
+.canvas-shell[data-pan-mode='true'] {
+  cursor: grab;
+}
+
+.canvas-shell[data-pan-mode='true']:active {
+  cursor: grabbing;
 }
 
 .scene-canvas,
@@ -2015,16 +2153,50 @@ kbd {
 }
 
 .stage-zoom {
+  display: flex;
+  align-items: center;
+  gap: 2px;
   flex: 0 0 auto;
-  padding: 5px 11px;
+  margin-left: auto;
+  padding: 3px;
   border: 1px solid rgba(15, 23, 42, 0.06);
-  border-radius: 999px;
+  border-radius: 10px;
   background: rgba(255, 255, 255, 0.88);
   font-weight: 550;
   color: #4b5563;
   white-space: nowrap;
   backdrop-filter: blur(6px);
   -webkit-backdrop-filter: blur(6px);
+  pointer-events: auto;
+}
+
+.stage-zoom output {
+  min-width: 38px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.stage-zoom .icon-btn,
+.stage-fit {
+  height: 32px;
+  min-width: 32px;
+}
+
+.stage-fit {
+  padding: 0 7px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  font-weight: 600;
+}
+
+.stage-fit:hover {
+  background: #f1f1f4;
+}
+
+.stage-zoom button[aria-pressed='true'] {
+  background: var(--accent-soft);
+  color: var(--accent);
 }
 
 .stage-message {
@@ -2058,6 +2230,10 @@ kbd {
 }
 
 /* Properties panel */
+
+.editor-mobile-actions {
+  display: none;
+}
 
 .editor-panel {
   flex: 0 0 264px;
@@ -2284,6 +2460,65 @@ kbd {
  * Responsive
  * ============================================================================================== */
 
+@container (max-width: 805px) {
+  .toolbar {
+    flex-wrap: wrap;
+    padding: 6px 12px;
+  }
+
+  .tb-formatting-toggle {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    width: auto;
+    padding: 0 7px;
+    font-size: 12px;
+    font-weight: 600;
+  }
+
+  .tb-formatting-toggle[aria-expanded='true'] {
+    background: var(--accent-soft);
+    color: var(--accent);
+  }
+
+  .tb-formatting {
+    display: none;
+    order: 1;
+    flex: 0 0 100%;
+    flex-wrap: wrap;
+    padding-top: 5px;
+    border-top: 1px solid var(--border);
+  }
+
+  .tb-formatting.is-open {
+    display: flex;
+  }
+
+  .tb-formatting .tb-divider {
+    margin: 0 2px;
+  }
+
+  .toolbar-right {
+    flex: 1 0 90px;
+    padding-left: 0;
+    justify-content: flex-end;
+  }
+
+  .pdf-export-actions > button {
+    display: inline-grid;
+    width: 32px;
+    padding: 0;
+  }
+
+  .pdf-export-label {
+    display: none;
+  }
+
+  .tb-subbar {
+    flex-wrap: wrap;
+  }
+}
+
 @media (max-width: 1080px) {
   .doc-page {
     padding: 36px 40px 130px;
@@ -2301,13 +2536,12 @@ kbd {
     top: 0;
     left: 0;
     bottom: 0;
-    transform: translateX(-102%);
-    transition: transform 0.18s var(--ease);
+    max-width: calc(100vw - 24px);
     box-shadow: var(--shadow-lg);
   }
 
   .sidebar.is-open {
-    transform: translateX(0);
+    animation: drawer-in 0.18s var(--ease);
   }
 
   .sidebar-close {
@@ -2346,6 +2580,37 @@ kbd {
     display: none;
   }
 
+  .editor-body {
+    display: grid;
+    grid-template-columns: 58px minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto auto;
+  }
+
+  .editor-panel.is-open {
+    display: flex;
+    grid-column: 1 / -1;
+    grid-row: 2;
+    width: auto;
+    max-height: min(32dvh, 255px);
+    border-top: 1px solid var(--border);
+    border-left: 0;
+  }
+
+  .editor-panel .panel-delete {
+    display: none;
+  }
+
+  .editor-mobile-actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    grid-column: 1 / -1;
+    grid-row: 3;
+    padding: 6px 12px;
+    border-top: 1px solid var(--border);
+  }
+
   .editor-filename {
     max-width: 120px;
   }
@@ -2364,6 +2629,25 @@ kbd {
     display: none;
   }
 
+  .editor-header {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: 8px;
+    padding: 10px 12px;
+  }
+
+  .editor-heading-text {
+    width: 100%;
+  }
+
+  .editor-filename {
+    max-width: none;
+  }
+
+  .history-group {
+    margin-right: auto;
+  }
+
   .header-divider {
     display: none;
   }
@@ -2373,6 +2657,8 @@ kbd {
   }
 
   .stage-footer {
+    left: 8px;
+    right: 8px;
     justify-content: flex-end;
   }
 

@@ -11,6 +11,7 @@ import {
   type MouseEvent as ReactMouseEvent,
 } from 'react';
 import { EditorContent, useEditor, type Editor as TiptapEditor } from '@tiptap/react';
+import { Extension } from '@tiptap/core';
 import StarterKit from '@tiptap/starter-kit';
 import CodeBlock from '@tiptap/extension-code-block';
 import Code from '@tiptap/extension-code';
@@ -26,19 +27,60 @@ import { Markdown } from 'tiptap-markdown';
 import { MarkdownSerializerState } from 'prosemirror-markdown';
 import type { EditorView } from '@tiptap/pm/view';
 import type { Slice } from '@tiptap/pm/model';
+import { Plugin, PluginKey } from '@tiptap/pm/state';
 import { AlertCircle, Check, Copy, ExternalLink, Loader2, Unlink } from 'lucide-react';
 import * as api from '../api';
 import { errorMessage, type Doc, type ImageUpload } from '../types';
 import { countWords } from '../lib/time';
+import { clearDocDraft, readDocDraft, sameContent, writeDocDraft, type DocContent } from '../lib/docDraft';
 import { toast } from '../lib/toast';
 import { Image } from '../extensions/Image';
 import Toolbar from './Toolbar';
+import ExportControl from './ExportControl';
 
 const AUTOSAVE_DELAY_MS = 600;
 const ACCEPTED_IMAGES = 'image/png,image/jpeg,image/webp,image/gif';
 const IMAGE_FILE_PATTERN = /\.(png|jpe?g|webp|gif)$/i;
 
 type SaveState = 'saved' | 'saving' | 'error';
+type ImagePosition = { from: number; to: number };
+type ImagePositionChange = { id: symbol; position?: ImagePosition };
+
+const imagePositionsKey = new PluginKey<Map<symbol, ImagePosition>>('imageUploadPositions');
+const ImageUploadPositions = Extension.create({
+  name: 'imageUploadPositions',
+  addProseMirrorPlugins() {
+    return [new Plugin({
+      key: imagePositionsKey,
+      state: {
+        init: () => new Map<symbol, ImagePosition>(),
+        apply(transaction, positions) {
+          const change = transaction.getMeta(imagePositionsKey) as ImagePositionChange | undefined;
+          if (!change && (!transaction.docChanged || positions.size === 0)) return positions;
+          const next = new Map<symbol, ImagePosition>();
+          for (const [id, position] of positions) {
+            const from = transaction.mapping.map(position.from, 1);
+            const to = position.from === position.to ? from : Math.max(from, transaction.mapping.map(position.to, -1));
+            next.set(id, { from, to });
+          }
+          if (change?.position) next.set(change.id, change.position);
+          else if (change) next.delete(change.id);
+          return next;
+        },
+      },
+    })];
+  },
+});
+
+function trackImagePosition(view: EditorView, position: ImagePosition): symbol {
+  const id = Symbol();
+  view.dispatch(view.state.tr.setMeta(imagePositionsKey, { id, position } satisfies ImagePositionChange));
+  return id;
+}
+
+function clearImagePosition(view: EditorView, id: symbol): void {
+  if (!view.isDestroyed) view.dispatch(view.state.tr.setMeta(imagePositionsKey, { id } satisfies ImagePositionChange));
+}
 
 /** State for the small link-action chip that appears when a link in the document is clicked. */
 type LinkChip = {
@@ -57,8 +99,8 @@ function displayHref(href: string): string {
 }
 
 export type EditorHandle = {
-  /** Save any pending edits immediately (resolves once the save attempt settles). */
-  flush: () => Promise<void>;
+  /** Wait for pending uploads and report whether the latest edits were saved. */
+  flush: () => Promise<boolean>;
   /** Cancel the pending autosave and skip the flush-on-unmount (used before deleting this doc). */
   discard: () => void;
   /** Undo `discard()` when the delete did not go through. */
@@ -71,6 +113,7 @@ type EditorProps = {
   focusTitleTick: number;
   onPersisted: (doc: Doc) => void;
   onOpenSidebar: () => void;
+  sidebarOpen: boolean;
 };
 
 type MarkdownStorage = {
@@ -165,11 +208,15 @@ function altFromFilename(filename: string): string {
  * One instance is mounted per document (keyed by doc id in App), so pending saves flush on switch.
  */
 const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
-  { doc, focusTitleTick, onPersisted, onOpenSidebar },
+  { doc, focusTitleTick, onPersisted, onOpenSidebar, sidebarOpen },
   ref,
 ) {
-  const [title, setTitle] = useState(doc.title);
-  const [saveState, setSaveState] = useState<SaveState>('saved');
+  const [storedDraft] = useState(() => readDocDraft(doc.id));
+  const draft = storedDraft && !sameContent(storedDraft, doc) ? storedDraft : undefined;
+  const [recoveryConflict, setRecoveryConflict] = useState(Boolean(draft && draft.baseUpdatedAt !== doc.updatedAt
+    && !(draft.pending && sameContent(draft.pending, doc))));
+  const [title, setTitle] = useState(draft?.title ?? doc.title);
+  const [saveState, setSaveState] = useState<SaveState>(draft ? 'saving' : 'saved');
   const [wordCount, setWordCount] = useState(0);
   const [uploadingCount, setUploadingCount] = useState(0);
   /** Floating Open/Copy/Remove chip shown when a link inside the document is clicked. */
@@ -182,67 +229,105 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
 
   const titleValueRef = useRef(title);
   titleValueRef.current = title;
-  const dirtyRef = useRef(false);
+  const dirtyRef = useRef(Boolean(draft));
+  const conflictRef = useRef(recoveryConflict);
+  const savedVersionRef = useRef(recoveryConflict && draft ? draft.baseUpdatedAt : doc.updatedAt);
+  const lastAttemptRef = useRef<DocContent | undefined>(draft?.pending);
+  const hasDraftCopyRef = useRef(Boolean(draft));
   const timerRef = useRef<number | null>(null);
-  const savingPromiseRef = useRef<Promise<void> | null>(null);
+  const savingPromiseRef = useRef<Promise<boolean> | null>(null);
   const suppressRef = useRef(false);
   const onPersistedRef = useRef(onPersisted);
   onPersistedRef.current = onPersisted;
+  const pendingUploadsRef = useRef(new Set<Promise<void>>());
+  const pickerPositionRef = useRef<symbol | null>(null);
 
   /* -------------------------------------------------------------------------------------------- *
-   * Autosave engine: 600 ms debounce, serialized saves, flush on hide/unmount, Cmd+S forces a save
+   * Autosave engine: 600 ms debounce, serialized saves, flush on navigation or page hide
    * ------------------------------------------------------------------------------------------ */
 
+  const preserveDraft = useCallback((content?: DocContent) => {
+    if (suppressRef.current) return true;
+    try {
+      const editor = editorInstanceRef.current;
+      const current = content ?? (editor && !editor.isDestroyed
+        ? { title: titleValueRef.current, markdown: getMarkdown(editor) }
+        : undefined);
+      if (current) {
+        hasDraftCopyRef.current = writeDocDraft(doc.id, {
+          ...current, baseUpdatedAt: savedVersionRef.current, pending: lastAttemptRef.current,
+        });
+        return hasDraftCopyRef.current;
+      }
+    } catch {
+      // The normal save path reports Markdown serialization failures.
+    }
+    return false;
+  }, [doc.id]);
+
   const flush = useCallback(
-    async (force = false): Promise<void> => {
+    async (force = false): Promise<boolean> => {
       for (;;) {
-        if (timerRef.current !== null) {
+        if (force && timerRef.current !== null) {
           window.clearTimeout(timerRef.current);
           timerRef.current = null;
         }
-        if (suppressRef.current) return;
+        if (suppressRef.current) return true;
+        if (conflictRef.current) {
+          preserveDraft();
+          return false;
+        }
 
         const inFlight = savingPromiseRef.current;
         if (inFlight) {
-          await inFlight;
+          if (!(await inFlight)) return false;
+          if (!force && timerRef.current !== null) return true;
           continue;
         }
-        if (!dirtyRef.current) return;
+        if (!dirtyRef.current) return true;
 
         const editor = editorInstanceRef.current;
-        if (!editor) return;
+        if (!editor || editor.isDestroyed) {
+          setSaveState('error');
+          return false;
+        }
 
         dirtyRef.current = false;
         setSaveState('saving');
-        const payload = { title: titleValueRef.current, markdown: getMarkdown(editor) };
-        let failed = false;
+        const title = titleValueRef.current;
 
         const task = (async () => {
           try {
+            const payload = { title, markdown: getMarkdown(editor) };
+            preserveDraft(payload);
+            lastAttemptRef.current = payload;
             const updated = await api.updateDoc(doc.id, payload);
-            onPersistedRef.current(updated);
+            savedVersionRef.current = updated.updatedAt;
+            lastAttemptRef.current = undefined;
+            if (!suppressRef.current) onPersistedRef.current(updated);
+            if (dirtyRef.current) {
+              preserveDraft();
+            } else {
+              clearDocDraft(doc.id);
+              hasDraftCopyRef.current = false;
+              setSaveState('saved');
+            }
+            return true;
           } catch (error) {
-            failed = true;
             dirtyRef.current = true;
             setSaveState('error');
-            toast.error(`Couldn't save “${payload.title.trim() || 'Untitled document'}”: ${errorMessage(error)}`);
+            if (!suppressRef.current) toast.error(`Couldn't save “${title.trim() || 'Untitled document'}”: ${errorMessage(error)}`);
+            return false;
           }
         })();
         savingPromiseRef.current = task;
-        await task;
+        const saved = await task;
         if (savingPromiseRef.current === task) savingPromiseRef.current = null;
 
-        if (failed) return;
-        if (!dirtyRef.current) {
-          setSaveState('saved');
-          return;
-        }
-        // More edits landed while the save was in flight. A forced save keeps going; an automatic
-        // one returns and lets the debounce timer scheduled by those edits do the next pass.
-        if (!force) return;
+        if (!saved || !force) return saved;
       }
     },
-    [doc.id],
+    [doc.id, preserveDraft],
   );
 
   const markDirty = useCallback(() => {
@@ -258,12 +343,19 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   const markDirtyRef = useRef(markDirty);
   markDirtyRef.current = markDirty;
 
+  const flushPending = useCallback(async () => {
+    while (!suppressRef.current) {
+      if (pendingUploadsRef.current.size) await Promise.all(pendingUploadsRef.current);
+      if (!(await flush(true))) return false;
+      if (!dirtyRef.current && !pendingUploadsRef.current.size) return true;
+    }
+    return true;
+  }, [flush]);
+
   useImperativeHandle(
     ref,
     () => ({
-      flush() {
-        return flush(true);
-      },
+      flush: flushPending,
       discard() {
         suppressRef.current = true;
         if (timerRef.current !== null) {
@@ -276,37 +368,46 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         if (dirtyRef.current) markDirtyRef.current();
       },
     }),
-    [flush],
+    [flushPending],
   );
 
-  // Flush pending work when the tab is hidden or closed (the mock writes localStorage synchronously).
+  // Save a recovery copy synchronously before an unload can interrupt the request.
   useEffect(() => {
+    const onBeforeUnload = (event: BeforeUnloadEvent) => {
+      if (suppressRef.current) return;
+      const hasUnprotectedChanges = dirtyRef.current ? !preserveDraft() : savingPromiseRef.current && !hasDraftCopyRef.current;
+      if (hasUnprotectedChanges) {
+        event.preventDefault();
+        event.returnValue = '';
+      }
+    };
     const flushIfDirty = () => {
-      if (dirtyRef.current) void flush(true);
+      if (!dirtyRef.current) return;
+      preserveDraft();
+      if (!conflictRef.current) void flush(true);
     };
     const onVisibility = () => {
       if (document.visibilityState === 'hidden') flushIfDirty();
     };
+    window.addEventListener('beforeunload', onBeforeUnload);
     window.addEventListener('pagehide', flushIfDirty);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
+      window.removeEventListener('beforeunload', onBeforeUnload);
       window.removeEventListener('pagehide', flushIfDirty);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [flush]);
+  }, [flush, preserveDraft]);
 
-  // Flush on unmount (switching documents / deleting). `discard()` suppresses this.
+  // App waits for the save before navigating away from a mounted editor.
   useEffect(() => {
     return () => {
       if (timerRef.current !== null) {
         window.clearTimeout(timerRef.current);
         timerRef.current = null;
       }
-      if (!suppressRef.current && (dirtyRef.current || savingPromiseRef.current)) {
-        void flush(true);
-      }
     };
-  }, [flush]);
+  }, []);
 
   // Cmd/Ctrl+S forces an immediate save.
   useEffect(() => {
@@ -324,18 +425,19 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
    * Image insertion: toolbar picker, paste and drag-drop all funnel into uploadFiles()
    * ------------------------------------------------------------------------------------------ */
 
-  const uploadFilesRef = useRef<(files: File[], position?: number) => Promise<void>>(async () => {});
+  const uploadFilesRef = useRef<(files: File[], id: symbol, view: EditorView) => void>(() => {});
 
-  const uploadFiles = useCallback(async (files: File[], position?: number): Promise<void> => {
+  const uploadFiles = useCallback(async (files: File[], id: symbol): Promise<void> => {
     const images = files.filter((file) => file.type.startsWith('image/') || IMAGE_FILE_PATTERN.test(file.name));
     if (images.length === 0) {
       toast.error('Only image files (PNG, JPG, WebP, or GIF) can be inserted.');
       return;
     }
     setUploadingCount((count) => count + images.length);
+    const uploaded: ImageUpload[] = [];
+    let inserted = false;
     try {
       const results = await Promise.allSettled(images.map((file) => api.uploadImage(file)));
-      const uploaded: ImageUpload[] = [];
       results.forEach((result, index) => {
         if (result.status === 'fulfilled') {
           uploaded.push(result.value);
@@ -346,24 +448,32 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       if (uploaded.length === 0) return;
 
       const instance = editorInstanceRef.current;
-      if (!instance || instance.isDestroyed) return;
+      if (!instance || instance.isDestroyed || suppressRef.current) return;
+      const position = imagePositionsKey.getState(instance.state)?.get(id);
+      if (!position) return;
       const nodes = uploaded.map((image) => ({
         type: 'image',
         attrs: { src: `/api/images/${image.id}`, alt: altFromFilename(image.filename) },
       }));
-      if (position === undefined) {
-        instance.chain().focus().insertContent(nodes).run();
-      } else {
-        const maxPosition = instance.state.doc.content.size;
-        const safePosition = Math.min(Math.max(position, 0), maxPosition);
-        instance.chain().focus().insertContentAt(safePosition, nodes).run();
-      }
+      const before = instance.state.doc;
+      inserted = instance.commands.insertContentAt(position, nodes, { updateSelection: false }) && instance.state.doc !== before;
+      if (!inserted) toast.error('Could not insert the uploaded images.');
+    } catch (error) {
+      toast.error(`Could not insert the uploaded images: ${errorMessage(error)}`);
     } finally {
+      if (!inserted) void Promise.allSettled(uploaded.map(({ id }) => api.deleteImage(id)));
       setUploadingCount((count) => Math.max(0, count - images.length));
     }
   }, []);
 
-  uploadFilesRef.current = uploadFiles;
+  const startUpload = useCallback((files: File[], id: symbol, view: EditorView) => {
+    const task = uploadFiles(files, id).finally(() => {
+      pendingUploadsRef.current.delete(task);
+      clearImagePosition(view, id);
+    });
+    pendingUploadsRef.current.add(task);
+  }, [uploadFiles]);
+  uploadFilesRef.current = startUpload;
 
   /* -------------------------------------------------------------------------------------------- *
    * TipTap editor
@@ -395,6 +505,7 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       TaskList,
       TaskItem.configure({ nested: true }),
       Image,
+      ImageUploadPositions,
       Markdown.configure({
         // GFM-style markdown is produced for everything the serializer understands. `html: true`
         // only acts as a safety net: structures markdown cannot express (e.g. a table cell with
@@ -410,7 +521,7 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
 
   const editor = useEditor({
     extensions,
-    content: doc.markdown,
+    content: draft?.markdown ?? doc.markdown,
     immediatelyRender: false,
     editorProps: {
       attributes: {
@@ -422,7 +533,8 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         const files = extractImageFiles(event.clipboardData);
         if (files.length === 0) return false;
         event.preventDefault();
-        void uploadFilesRef.current(files, view.state.selection.from);
+        const from = view.state.selection.from;
+        uploadFilesRef.current(files, trackImagePosition(view, { from, to: from }), view);
         return true;
       },
       handleDrop: (view: EditorView, event: DragEvent, _slice: Slice, moved: boolean): boolean => {
@@ -432,7 +544,7 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
         event.preventDefault();
         const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
         const position = coords ? coords.pos : view.state.selection.from;
-        void uploadFilesRef.current(files, position);
+        uploadFilesRef.current(files, trackImagePosition(view, { from: position, to: position }), view);
         return true;
       },
       handleDOMEvents: {
@@ -446,6 +558,7 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     },
     onCreate: ({ editor: instance }) => {
       setWordCount(countWords(instance.getText()));
+      if (draft && !conflictRef.current) markDirtyRef.current();
     },
     onUpdate: ({ editor: instance }) => {
       setWordCount(countWords(instance.getText()));
@@ -457,6 +570,34 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
     editorInstanceRef.current = editor;
     if (editor) setWordCount(countWords(editor.getText()));
   }, [editor]);
+
+  useEffect(() => {
+    if (storedDraft && !draft) clearDocDraft(doc.id);
+  }, [doc.id, storedDraft, draft]);
+
+  function keepRecoveredDraft() {
+    savedVersionRef.current = doc.updatedAt;
+    lastAttemptRef.current = undefined;
+    conflictRef.current = false;
+    setRecoveryConflict(false);
+    void flush(true);
+  }
+
+  function useServerCopy() {
+    if (!editor) return;
+    editor.commands.setContent(doc.markdown, false);
+    setWordCount(countWords(editor.getText()));
+    titleValueRef.current = doc.title;
+    setTitle(doc.title);
+    dirtyRef.current = false;
+    conflictRef.current = false;
+    lastAttemptRef.current = undefined;
+    savedVersionRef.current = doc.updatedAt;
+    hasDraftCopyRef.current = false;
+    setRecoveryConflict(false);
+    setSaveState('saved');
+    clearDocDraft(doc.id);
+  }
 
   /* -------------------------------------------------------------------------------------------- *
    * Link interaction: clicking a link shows an Open/Copy/Remove chip; ⌘/Ctrl+Click opens directly
@@ -566,13 +707,38 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
   const handleFileInputChange = (event: ChangeEvent<HTMLInputElement>) => {
     const files = Array.from(event.target.files ?? []);
     event.target.value = '';
-    if (files.length > 0) void uploadFiles(files);
+    const id = pickerPositionRef.current;
+    pickerPositionRef.current = null;
+    if (!id || !editor) return;
+    if (files.length > 0) startUpload(files, id, editor.view);
+    else clearImagePosition(editor.view, id);
+  };
+
+  const clearPickerPosition = useCallback(() => {
+    if (pickerPositionRef.current && editor) clearImagePosition(editor.view, pickerPositionRef.current);
+    pickerPositionRef.current = null;
+  }, [editor]);
+
+  useEffect(() => {
+    const input = fileInputRef.current;
+    input?.addEventListener('cancel', clearPickerPosition);
+    return () => input?.removeEventListener('cancel', clearPickerPosition);
+  }, [clearPickerPosition]);
+
+  const handlePickImages = () => {
+    if (!editor || !fileInputRef.current) return;
+    clearPickerPosition();
+    const { from, to } = editor.state.selection;
+    pickerPositionRef.current = trackImagePosition(editor.view, { from, to });
+    fileInputRef.current.click();
   };
 
   const uploading = uploadingCount > 0;
 
   const saveIndicator =
-    saveState === 'error' ? (
+    recoveryConflict ? (
+      <span className="save-indicator">Recovered draft</span>
+    ) : saveState === 'error' ? (
       <button type="button" className="save-indicator is-error" onClick={() => void flush(true)} title="Retry saving">
         <AlertCircle size={14} aria-hidden="true" /> Couldn&apos;t save · Retry
       </button>
@@ -591,12 +757,16 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
       <Toolbar
         editor={editor}
         uploading={uploading}
-        onPickImages={() => fileInputRef.current?.click()}
+        onPickImages={handlePickImages}
         onOpenSidebar={onOpenSidebar}
+        sidebarOpen={sidebarOpen}
         rightSlot={
-          <span className="save-slot" aria-live="polite" title="Changes are saved automatically">
-            {saveIndicator}
-          </span>
+          <>
+            {api.pdfExports && <ExportControl docId={doc.id} save={flushPending} />}
+            <span className="save-slot" aria-live="polite" title="Changes are saved automatically">
+              {saveIndicator}
+            </span>
+          </>
         }
       />
       <input
@@ -612,6 +782,15 @@ const Editor = forwardRef<EditorHandle, EditorProps>(function Editor(
 
       <div className="editor-scroll">
         <main className="doc-page" ref={pageRef}>
+          {recoveryConflict && (
+            <section className="draft-recovery" aria-label="Recovered draft">
+              <p>A newer copy is on the server. Your recovered draft is open here.</p>
+              <div>
+                <button type="button" className="btn btn-primary btn-sm" onClick={keepRecoveredDraft} disabled={!editor}>Save draft</button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={useServerCopy} disabled={!editor}>Use server copy</button>
+              </div>
+            </section>
+          )}
           <input
             ref={titleRef}
             className="doc-title"

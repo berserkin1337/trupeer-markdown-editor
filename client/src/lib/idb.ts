@@ -1,9 +1,4 @@
-/**
- * Minimal IndexedDB blob store used by the mock API to keep uploaded image bytes out of
- * localStorage (which only holds a few MB). Every helper degrades gracefully: if IndexedDB is
- * unavailable (e.g. some private-browsing modes) callers simply lose cross-reload blob persistence
- * instead of crashing.
- */
+import { ApiError } from '../types';
 
 const DB_NAME = 'trupeer-mock';
 const DB_VERSION = 1;
@@ -24,35 +19,39 @@ function openDb(): Promise<IDBDatabase | null> {
         const db = request.result;
         if (!db.objectStoreNames.contains(STORE)) db.createObjectStore(STORE);
       };
-      request.onsuccess = () => resolve(request.result);
+      request.onsuccess = () => {
+        const db = request.result;
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        resolve(db);
+      };
       request.onerror = () => resolve(null);
       request.onblocked = () => resolve(null);
     } catch {
       resolve(null);
     }
   });
-  return dbPromise;
+  return dbPromise.then((db) => {
+    if (!db) dbPromise = null;
+    return db;
+  });
 }
 
-function runTransaction<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>): Promise<T | null> {
-  return openDb().then(
-    (db) =>
-      new Promise<T | null>((resolve) => {
-        if (!db) {
-          resolve(null);
-          return;
-        }
-        try {
-          const tx = db.transaction(STORE, mode);
-          const request = work(tx.objectStore(STORE));
-          request.onsuccess = () => resolve(request.result);
-          request.onerror = () => resolve(null);
-          tx.onabort = () => resolve(null);
-        } catch {
-          resolve(null);
-        }
-      }),
-  );
+async function runTransaction<T>(mode: IDBTransactionMode, work: (store: IDBObjectStore) => IDBRequest<T>): Promise<T> {
+  const db = await openDb();
+  if (!db) throw new ApiError(507, 'Browser image storage is unavailable.');
+  try {
+    return await new Promise<T>((resolve, reject) => {
+      const tx = db.transaction(STORE, mode);
+      const request = work(tx.objectStore(STORE));
+      tx.oncomplete = () => resolve(request.result);
+      tx.onabort = () => reject(tx.error ?? request.error);
+    });
+  } catch {
+    throw new ApiError(507, 'Browser image storage could not complete the operation.');
+  }
 }
 
 export async function putBlob(id: string, blob: Blob): Promise<void> {
@@ -60,7 +59,7 @@ export async function putBlob(id: string, blob: Blob): Promise<void> {
 }
 
 export async function getBlob(id: string): Promise<Blob | null> {
-  const result = await runTransaction<Blob>('readonly', (store) => store.get(id) as IDBRequest<Blob>);
+  const result: unknown = await runTransaction('readonly', (store) => store.get(id));
   return result instanceof Blob ? result : null;
 }
 

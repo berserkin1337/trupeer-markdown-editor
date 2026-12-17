@@ -1,5 +1,4 @@
 import {
-  useCallback,
   useEffect,
   useMemo,
   useReducer,
@@ -10,6 +9,7 @@ import {
   type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type ReactNode,
+  type WheelEvent as ReactWheelEvent,
 } from 'react';
 import { createPortal } from 'react-dom';
 import {
@@ -18,12 +18,16 @@ import {
   Circle,
   Crop as CropIcon,
   EyeOff,
+  Hand,
   ImageOff,
   Loader2,
+  Minus,
   MousePointer2,
   Pencil,
+  Plus,
   Redo2,
   RotateCcw,
+  SlidersHorizontal,
   Square,
   Trash2,
   Type,
@@ -31,6 +35,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import * as api from '../api';
+import { useModalFocus } from '../lib/useModalFocus';
 import { errorMessage, type Annotation, type ArrowAnnotation, type ImageMeta, type Point, type Rect, type TextAnnotation } from '../types';
 import {
   annotationHandlePoints,
@@ -69,7 +74,7 @@ const HANDLE_SIZE = 9;
 const PAD_X = 64;
 const PAD_TOP = 28;
 const PAD_BOTTOM = 56;
-const MAX_FIT_SCALE = 2.5;
+const MAX_ZOOM = 2.5;
 
 const COLORS: { value: string; name: string }[] = [
   { value: '#ef4444', name: 'Red' },
@@ -150,9 +155,12 @@ type TextEdit = {
   baseline: Snapshot;
 };
 
-type Fit = {
+type CanvasView = {
   cssWidth: number;
   cssHeight: number;
+  scale: number;
+  offsetX: number;
+  offsetY: number;
   dpr: number;
   backingWidth: number;
   backingHeight: number;
@@ -258,6 +266,10 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [textEdit, setTextEdit] = useState<TextEdit | null>(null);
   const [cursor, setCursor] = useState('default');
+  const [propertiesOpen, setPropertiesOpen] = useState(false);
+  const [zoom, setZoom] = useState<number | null>(null);
+  const [viewCenter, setViewCenter] = useState<Point>({ x: meta.width / 2, y: meta.height / 2 });
+  const [panMode, setPanMode] = useState(false);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -266,6 +278,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
   const defaultsRef = useRef(defaults);
   defaultsRef.current = defaults;
   const dragRef = useRef<Drag | null>(null);
+  const panDragRef = useRef<{ pointerId: number; start: Point; center: Point } | null>(null);
   const savingRef = useRef(false);
 
   const shellRef = useRef<HTMLDivElement>(null);
@@ -274,6 +287,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
   const overlayCanvasRef = useRef<HTMLCanvasElement>(null);
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const modalRef = useRef<HTMLDivElement>(null);
+  useModalFocus(modalRef);
 
   const dirty = useMemo(
     () => JSON.stringify(snapshotOf(state)) !== JSON.stringify(initialSnapshot),
@@ -290,7 +304,6 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
     document.body.classList.add('modal-open');
-    modalRef.current?.focus();
     return () => {
       document.body.style.overflow = previousOverflow;
       document.body.classList.remove('modal-open');
@@ -329,31 +342,65 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
     return () => observer.disconnect();
   }, []);
 
-  const fit = useMemo<Fit | null>(() => {
+  const availWidth = Math.max(40, stageSize.width - PAD_X);
+  const availHeight = Math.max(40, stageSize.height - PAD_TOP - PAD_BOTTOM);
+  const fitScale = Math.min(availWidth / meta.width, availHeight / meta.height, MAX_ZOOM);
+  const viewScale = Math.max(zoom ?? fitScale, fitScale);
+  const view = useMemo<CanvasView | null>(() => {
     if (!image || stageSize.width < 10 || stageSize.height < 10) return null;
-    const availWidth = Math.max(40, stageSize.width - PAD_X);
-    const availHeight = Math.max(40, stageSize.height - PAD_TOP - PAD_BOTTOM);
-    const rawScale = Math.min(availWidth / meta.width, availHeight / meta.height);
-    const fitScale = Math.min(rawScale, MAX_FIT_SCALE);
-    const cssWidth = Math.max(1, Math.floor(meta.width * fitScale));
-    const cssHeight = Math.max(1, Math.floor(meta.height * fitScale));
+    // Keep the canvases at viewport size, even when inspecting a large screenshot at full resolution.
+    const cssWidth = Math.max(1, Math.floor(Math.min(availWidth, meta.width * viewScale)));
+    const cssHeight = Math.max(1, Math.floor(Math.min(availHeight, meta.height * viewScale)));
     const dpr = clamp(window.devicePixelRatio || 1, 1, 2);
     return {
       cssWidth,
       cssHeight,
+      scale: viewScale,
+      offsetX: clamp(Math.round(viewCenter.x * viewScale - cssWidth / 2), 0, Math.max(0, meta.width * viewScale - cssWidth)),
+      offsetY: clamp(Math.round(viewCenter.y * viewScale - cssHeight / 2), 0, Math.max(0, meta.height * viewScale - cssHeight)),
       dpr,
       backingWidth: Math.max(1, Math.round(cssWidth * dpr)),
       backingHeight: Math.max(1, Math.round(cssHeight * dpr)),
     };
-  }, [image, meta.width, meta.height, stageSize.width, stageSize.height]);
+  }, [image, meta.width, meta.height, stageSize.width, stageSize.height, availWidth, availHeight, viewScale, viewCenter]);
 
-  const fitRef = useRef<Fit | null>(fit);
-  fitRef.current = fit;
+  const canPan = viewScale > fitScale;
+  const pxPerCss = () => 1 / viewScale;
 
-  const pxPerCss = useCallback(() => {
-    const currentFit = fitRef.current;
-    return currentFit ? meta.width / currentFit.cssWidth : 1;
-  }, [meta.width]);
+  function fitImage(): void {
+    if (dragRef.current || panDragRef.current) return;
+    setZoom(null);
+    setViewCenter({ x: meta.width / 2, y: meta.height / 2 });
+    setPanMode(false);
+  }
+
+  function changeZoom(multiplier: number): void {
+    if (dragRef.current || panDragRef.current) return;
+    const next = clamp(viewScale * multiplier, fitScale, MAX_ZOOM);
+    if (next === fitScale) fitImage();
+    else setZoom(next);
+  }
+
+  function limitViewCenter(center: Point, current: CanvasView): Point {
+    const marginX = Math.min(meta.width / 2, current.cssWidth / (current.scale * 2));
+    const marginY = Math.min(meta.height / 2, current.cssHeight / (current.scale * 2));
+    return { x: clamp(center.x, marginX, meta.width - marginX), y: clamp(center.y, marginY, meta.height - marginY) };
+  }
+
+  function panBy(dx: number, dy: number): void {
+    if (!view || !canPan || dragRef.current || panDragRef.current || textEditRef.current) return;
+    setViewCenter((previous) => {
+      const center = limitViewCenter(previous, view);
+      return limitViewCenter({ x: center.x + dx / view.scale, y: center.y + dy / view.scale }, view);
+    });
+  }
+
+  function handleWheel(event: ReactWheelEvent<HTMLDivElement>): void {
+    if (event.ctrlKey || event.metaKey) return;
+    const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? (view?.cssHeight ?? 1) : 1;
+    const horizontal = event.shiftKey && event.deltaX === 0;
+    panBy((horizontal ? event.deltaY : event.deltaX) * unit, horizontal ? 0 : event.deltaY * unit);
+  }
 
   /* -------------------------------------------------------------------------------------------- *
    * Canvas rendering: scene (shared renderer) + overlay (selection / crop handles)
@@ -361,29 +408,28 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
 
   useEffect(() => {
     const canvas = sceneCanvasRef.current;
-    if (!canvas || !image || !fit) return;
+    if (!canvas || !image || !view) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    const unit = fit.backingWidth / meta.width;
-    ctx.setTransform(unit, 0, 0, unit, 0, 0);
+    const unit = view.scale * view.dpr;
+    ctx.setTransform(unit, 0, 0, unit, -view.offsetX * view.dpr, -view.offsetY * view.dpr);
     drawScene(ctx, image, meta.width, meta.height, state.annotations, state.crop, { showFull: true });
     ctx.setTransform(1, 0, 0, 1, 0, 0);
-  }, [image, fit, meta.width, meta.height, state.annotations, state.crop]);
+  }, [image, view, meta.width, meta.height, state.annotations, state.crop]);
 
   useEffect(() => {
     const canvas = overlayCanvasRef.current;
-    if (!canvas || !fit) return;
+    if (!canvas || !view) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
     ctx.setTransform(1, 0, 0, 1, 0, 0);
     ctx.clearRect(0, 0, canvas.width, canvas.height);
-    ctx.setTransform(fit.dpr, 0, 0, fit.dpr, 0, 0);
+    ctx.setTransform(view.dpr, 0, 0, view.dpr, -view.offsetX * view.dpr, -view.offsetY * view.dpr);
 
-    const sx = fit.cssWidth / meta.width;
-    const sy = fit.cssHeight / meta.height;
-    const toCss = (point: Point): Point => ({ x: point.x * sx, y: point.y * sy });
+    const magnification = view.scale;
+    const toCss = (point: Point): Point => ({ x: point.x * magnification, y: point.y * magnification });
 
     const drawHandle = (point: Point, shape: 'square' | 'circle' = 'square') => {
       const { x, y } = toCss(point);
@@ -416,8 +462,8 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
     // Crop frame + 8 handles (crop tool, or select tool with nothing selected).
     if (crop && (tool === 'crop' || (tool === 'select' && !selectedId))) {
       const origin = toCss({ x: crop.x, y: crop.y });
-      const width = crop.w * sx;
-      const height = crop.h * sy;
+      const width = crop.w * magnification;
+      const height = crop.h * magnification;
       ctx.save();
       ctx.strokeStyle = 'rgba(255, 255, 255, 0.92)';
       ctx.lineWidth = 3;
@@ -437,10 +483,10 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
       } else {
         const bounds = getAnnotationBounds(selected);
         const pad = 3;
-        const x = bounds.x * sx - pad;
-        const y = bounds.y * sy - pad;
-        const width = bounds.w * sx + pad * 2;
-        const height = bounds.h * sy + pad * 2;
+        const x = bounds.x * magnification - pad;
+        const y = bounds.y * magnification - pad;
+        const width = bounds.w * magnification + pad * 2;
+        const height = bounds.h * magnification + pad * 2;
         ctx.save();
         ctx.shadowColor = 'rgba(255, 255, 255, 0.6)';
         ctx.shadowBlur = 0;
@@ -451,7 +497,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
         for (const { point } of annotationHandlePoints(selected)) drawHandle(point);
       }
     }
-  }, [state, fit, meta.width, meta.height, textEdit]);
+  }, [state, view, textEdit]);
 
   /* -------------------------------------------------------------------------------------------- *
    * Editing operations
@@ -459,10 +505,10 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
 
   function eventPoint(event: { clientX: number; clientY: number }): Point {
     const shell = shellRef.current;
-    if (!shell) return { x: 0, y: 0 };
+    if (!shell || !view) return { x: 0, y: 0 };
     const rect = shell.getBoundingClientRect();
-    const x = ((event.clientX - rect.left) / Math.max(1, rect.width)) * meta.width;
-    const y = ((event.clientY - rect.top) / Math.max(1, rect.height)) * meta.height;
+    const x = (event.clientX - rect.left + view.offsetX) / view.scale;
+    const y = (event.clientY - rect.top + view.offsetY) / view.scale;
     return { x: clamp(x, 0, meta.width), y: clamp(y, 0, meta.height) };
   }
 
@@ -493,6 +539,11 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
 
   function startEditingExisting(annotation: TextAnnotation): void {
     if (textEditRef.current) return;
+    setPanMode(false);
+    if (view && (annotation.x * view.scale < view.offsetX || annotation.x * view.scale >= view.offsetX + view.cssWidth
+      || annotation.y * view.scale < view.offsetY || annotation.y * view.scale >= view.offsetY + view.cssHeight)) {
+      setViewCenter(limitViewCenter({ x: annotation.x, y: annotation.y }, view));
+    }
     const current = stateRef.current;
     const edit: TextEdit = {
       id: annotation.id,
@@ -555,6 +606,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
 
   function selectTool(tool: Tool): void {
     if (textEditRef.current) finishTextEdit('commit');
+    setPanMode(false);
     dispatch({ type: 'tool', tool });
   }
 
@@ -672,7 +724,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
   }
 
   function handlePointerDown(event: ReactPointerEvent<HTMLDivElement>): void {
-    if (event.button !== 0 || !fit || !image) return;
+    if (event.button !== 0 || !view || !image || dragRef.current || panDragRef.current) return;
     // NOTE: no preventDefault here — cancelling pointerdown suppresses the browser's compatibility
     // mouse events, which would kill native dblclick (double-click-to-edit). Text selection and
     // touch scrolling are already handled by user-select/touch-action CSS on .canvas-shell.
@@ -683,6 +735,15 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
     }
     const shell = shellRef.current;
     if (!shell) return;
+    if (panMode && canPan) {
+      panDragRef.current = {
+        pointerId: event.pointerId,
+        start: { x: event.clientX, y: event.clientY },
+        center: { x: (view.offsetX + view.cssWidth / 2) / view.scale, y: (view.offsetY + view.cssHeight / 2) / view.scale },
+      };
+      shell.setPointerCapture(event.pointerId);
+      return;
+    }
 
     const pt = eventPoint(event);
     const current = stateRef.current;
@@ -759,7 +820,18 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
   }
 
   function handlePointerMove(event: ReactPointerEvent<HTMLDivElement>): void {
-    if (!fit || !image) return;
+    if (!view || !image) return;
+    const panDrag = panDragRef.current;
+    if (panDrag) {
+      if (event.pointerId === panDrag.pointerId) {
+        setViewCenter(limitViewCenter({
+          x: panDrag.center.x - (event.clientX - panDrag.start.x) / view.scale,
+          y: panDrag.center.y - (event.clientY - panDrag.start.y) / view.scale,
+        }, view));
+      }
+      return;
+    }
+    if (panMode && canPan) return;
     const pt = eventPoint(event);
     const drag = dragRef.current;
     if (!drag) {
@@ -845,18 +917,26 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
   }
 
   function handlePointerUp(event: ReactPointerEvent<HTMLDivElement>): void {
+    if (panDragRef.current?.pointerId === event.pointerId) {
+      panDragRef.current = null;
+      return;
+    }
     const drag = dragRef.current;
-    if (!drag) return;
+    if (drag?.pointerId !== event.pointerId) return;
     dragRef.current = null;
     const shell = shellRef.current;
     if (shell?.hasPointerCapture(event.pointerId)) shell.releasePointerCapture(event.pointerId);
-    if (drag.pointerId !== event.pointerId || !fit) return;
+    if (!view) return;
     finalizeDrag(drag, eventPoint(event));
   }
 
   function handlePointerCancel(event: ReactPointerEvent<HTMLDivElement>): void {
+    if (panDragRef.current?.pointerId === event.pointerId) {
+      panDragRef.current = null;
+      return;
+    }
     const drag = dragRef.current;
-    if (!drag) return;
+    if (drag?.pointerId !== event.pointerId) return;
     dragRef.current = null;
     const shell = shellRef.current;
     if (shell?.hasPointerCapture(event.pointerId)) shell.releasePointerCapture(event.pointerId);
@@ -864,7 +944,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
   }
 
   function handleDoubleClick(event: ReactMouseEvent<HTMLDivElement>): void {
-    if (!fit || textEditRef.current) return;
+    if (!view || textEditRef.current || (panMode && canPan)) return;
     const current = stateRef.current;
     if (current.tool !== 'select') return;
     const pt = eventPoint(event);
@@ -873,6 +953,11 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
   }
 
   function handleEscape(): void {
+    if (panMode && canPan) {
+      panDragRef.current = null;
+      setPanMode(false);
+      return;
+    }
     const drag = dragRef.current;
     if (drag) {
       dragRef.current = null;
@@ -890,6 +975,16 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
       return;
     }
     requestClose();
+  }
+
+  function handleCanvasKeys(event: ReactKeyboardEvent<HTMLDivElement>): void {
+    if (event.target !== event.currentTarget || !canPan || event.metaKey || event.ctrlKey || event.altKey) return;
+    const step = event.shiftKey ? 240 : 56;
+    const x = event.key === 'ArrowLeft' ? -step : event.key === 'ArrowRight' ? step : 0;
+    const y = event.key === 'ArrowUp' ? -step : event.key === 'ArrowDown' ? step : 0;
+    if (!x && !y) return;
+    event.preventDefault();
+    panBy(x, y);
   }
 
   function handleTextareaKeyDown(event: ReactKeyboardEvent<HTMLTextAreaElement>): void {
@@ -1015,6 +1110,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
 
   let hintText: string;
   if (textEdit) hintText = 'Enter to finish · Shift+Enter for a new line · Esc to cancel';
+  else if (panMode && canPan) hintText = 'Drag to pan · Use the arrow keys when the canvas has focus';
   else if (selected) {
     hintText = `Drag to move · Drag handles to resize${selected.type === 'text' ? ' · Double-click to edit text' : ''} · Del to delete`;
   } else if (state.tool === 'select') {
@@ -1044,20 +1140,18 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
 
   const editingAnnotation = textEdit ? state.annotations.find((annotation) => annotation.id === textEdit.id) : undefined;
   let textOverlay: ReactNode = null;
-  if (textEdit && editingAnnotation?.type === 'text' && fit) {
-    const sx = fit.cssWidth / meta.width;
-    const sy = fit.cssHeight / meta.height;
+  if (textEdit && editingAnnotation?.type === 'text' && view) {
     const metrics = measureText(editingAnnotation.text, editingAnnotation.fontSize);
     // The canvas draws each line with textBaseline 'top' at y + i*LINE_HEIGHT; a CSS line box adds
     // ((LINE_HEIGHT - 1) / 2) of half-leading above the glyph em-box, so compensate to align the
     // invisible textarea's caret exactly with the canvas-rendered glyphs.
-    const halfLeading = (editingAnnotation.fontSize * sy * (LINE_HEIGHT - 1)) / 2;
+    const halfLeading = (editingAnnotation.fontSize * view.scale * (LINE_HEIGHT - 1)) / 2;
     const style: CSSProperties = {
-      left: editingAnnotation.x * sx,
-      top: editingAnnotation.y * sy - halfLeading,
-      width: Math.max(metrics.width * sx + 24, 72),
-      height: Math.max(metrics.height * sy + halfLeading * 2, editingAnnotation.fontSize * sy * LINE_HEIGHT),
-      fontSize: editingAnnotation.fontSize * sy,
+      left: editingAnnotation.x * view.scale - view.offsetX,
+      top: editingAnnotation.y * view.scale - view.offsetY - halfLeading,
+      width: Math.max(metrics.width * view.scale + 24, 72),
+      height: Math.max(metrics.height * view.scale + halfLeading * 2, editingAnnotation.fontSize * view.scale * LINE_HEIGHT),
+      fontSize: editingAnnotation.fontSize * view.scale,
       lineHeight: LINE_HEIGHT,
       fontFamily: FONT_FAMILY,
       color: 'transparent',
@@ -1230,7 +1324,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
                   {meta.filename}
                 </span>
                 <span className="dot-sep">·</span>
-                {meta.width} × {meta.height} px
+                <span className="editor-dimensions">{meta.width} × {meta.height} px</span>
                 {dirty && (
                   <>
                     <span className="dot-sep">·</span>
@@ -1316,7 +1410,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
             )}
           </nav>
 
-          <div className="editor-stage" ref={stageRef}>
+          <div className="editor-stage" ref={stageRef} onWheel={handleWheel}>
             {imageError ? (
               <div className="stage-message" role="alert">
                 <span className="stage-message-icon">
@@ -1327,7 +1421,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
                   Close
                 </button>
               </div>
-            ) : !image || !fit ? (
+            ) : !image || !view ? (
               <div className="stage-message" role="status">
                 <Loader2 size={22} className="spin" aria-hidden="true" />
                 <p>Loading screenshot…</p>
@@ -1336,7 +1430,12 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
               <div
                 className="canvas-shell"
                 ref={shellRef}
-                style={{ width: fit.cssWidth, height: fit.cssHeight, cursor }}
+                style={{ width: view.cssWidth, height: view.cssHeight, cursor: panMode && canPan ? undefined : cursor }}
+                data-pan-mode={panMode && canPan}
+                tabIndex={canPan ? 0 : undefined}
+                role="region"
+                aria-label="Screenshot canvas"
+                onKeyDown={handleCanvasKeys}
                 onPointerDown={handlePointerDown}
                 onPointerMove={handlePointerMove}
                 onPointerUp={handlePointerUp}
@@ -1346,29 +1445,41 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
                 <canvas
                   ref={sceneCanvasRef}
                   className="scene-canvas"
-                  width={fit.backingWidth}
-                  height={fit.backingHeight}
-                  style={{ width: fit.cssWidth, height: fit.cssHeight }}
+                  width={view.backingWidth}
+                  height={view.backingHeight}
+                  style={{ width: view.cssWidth, height: view.cssHeight }}
                 />
                 <canvas
                   ref={overlayCanvasRef}
                   className="overlay-canvas"
-                  width={fit.backingWidth}
-                  height={fit.backingHeight}
-                  style={{ width: fit.cssWidth, height: fit.cssHeight }}
+                  width={view.backingWidth}
+                  height={view.backingHeight}
+                  style={{ width: view.cssWidth, height: view.cssHeight }}
                 />
                 {textOverlay}
               </div>
             )}
-            {image && !imageError && fit && (
+            {image && !imageError && view && (
               <div className="stage-footer">
                 <span className="stage-hint">{hintText}</span>
-                <span className="stage-zoom">{Math.round((fit.cssWidth / meta.width) * 100)}% · Fit</span>
+                <div className="stage-zoom" role="group" aria-label="Zoom and pan">
+                  <button type="button" className="icon-btn" aria-label="Pan image" title="Drag to pan" aria-pressed={panMode && canPan} disabled={!canPan} onClick={() => setPanMode(!panMode)}>
+                    <Hand size={15} />
+                  </button>
+                  <button type="button" className="icon-btn" aria-label="Zoom out" title="Zoom out" disabled={!canPan} onClick={() => changeZoom(1 / 1.5)}>
+                    <Minus size={15} />
+                  </button>
+                  <output aria-label="Zoom">{Math.round(view.scale * 100)}%</output>
+                  <button type="button" className="icon-btn" aria-label="Zoom in" title="Zoom in" disabled={view.scale >= MAX_ZOOM} onClick={() => changeZoom(1.5)}>
+                    <Plus size={15} />
+                  </button>
+                  <button type="button" className="stage-fit" aria-label="Fit screenshot" aria-pressed={!canPan} onClick={fitImage}>Fit</button>
+                </div>
               </div>
             )}
           </div>
 
-          <aside className="editor-panel" aria-label="Properties">
+          <aside id="screenshot-properties" className={`editor-panel${propertiesOpen ? ' is-open' : ''}`} aria-label="Properties">
             <div className="panel-head">
               <h3>{panelTitle}</h3>
               <p>{panelSubtitle}</p>
@@ -1464,7 +1575,7 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
             </div>
 
             {selected ? (
-              <div className="panel-footer">
+              <div className="panel-footer panel-delete">
                 <button type="button" className="btn btn-danger-ghost btn-block" onClick={deleteSelected}>
                   <Trash2 size={15} aria-hidden="true" /> Delete annotation <kbd>Del</kbd>
                 </button>
@@ -1477,6 +1588,16 @@ export default function ScreenshotEditor({ meta, onClose, onSaved }: Props) {
               </div>
             ) : null}
           </aside>
+          <div className="editor-mobile-actions">
+            <button type="button" className="btn btn-secondary" aria-controls="screenshot-properties" aria-expanded={propertiesOpen} onClick={() => setPropertiesOpen(!propertiesOpen)}>
+              <SlidersHorizontal size={16} aria-hidden="true" /> {propertiesOpen ? 'Hide properties' : 'Properties'}
+            </button>
+            {selected && (
+              <button type="button" className="btn btn-danger-ghost" onClick={deleteSelected}>
+                <Trash2 size={16} aria-hidden="true" /> Delete annotation
+              </button>
+            )}
+          </div>
         </div>
       </div>
 

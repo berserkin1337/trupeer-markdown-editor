@@ -82,6 +82,14 @@ export type UpdateImageMetaInput = {
   crop: Crop;
 };
 
+export type PdfExport = {
+  id: string;
+  title: string;
+  status: 'queued' | 'rendering' | 'ready' | 'failed';
+  error: string | null;
+  downloadUrl: string | null;
+};
+
 /** Error thrown by every API implementation; `status` mirrors the HTTP status code. */
 export class ApiError extends Error {
   readonly status: number;
